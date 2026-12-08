@@ -74,12 +74,12 @@ describe('annotateRanking', () => {
     const candidates = [
       { modelName: 'a', nodeHost: 'h1', score: 70, rationale: breakdown(70, 30) },
       { modelName: 'b', nodeHost: 'h1', score: 60, rationale: breakdown(60, 10) },
-    ] as any[]
+    ]
     annotateRanking(candidates)
-    expect(candidates[0].rationale.ranking.rank).toBe(1)
-    expect(candidates[1].rationale.ranking.rank).toBe(2)
-    expect(Math.abs(candidates[1].rationale.ranking.gap)).toBeCloseTo(10)
-    expect(candidates[0].rationale.ranking.decisive).toBe('latency')
+    expect(candidates[0].rationale.ranking?.rank).toBe(1)
+    expect(candidates[1].rationale.ranking?.rank).toBe(2)
+    expect(Math.abs(candidates[1].rationale.ranking!.gap)).toBeCloseTo(10)
+    expect(candidates[0].rationale.ranking?.decisive).toBe('latency')
   })
 })
 

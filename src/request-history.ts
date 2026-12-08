@@ -21,7 +21,6 @@ const MAX_IMAGES_PER_MESSAGE = 4
 const MAX_CAPTURED_CONTENT_CHARS = 64_000
 const MAX_CAPTURED_THINKING_CHARS = 32_000
 const MAX_TOOL_ARGUMENT_CHARS = 16_000
-const MAX_PREVIEW_CHARS = 4_000
 
 export interface AttemptRecord {
   nodeHost: string
@@ -263,7 +262,7 @@ function applyEntryBudget(messages: MessageRecord[]): MessageRecord[] {
         record.thinking = truncateCappedText(record.thinking, MAX_CAPTURED_THINKING_CHARS)
       }
       const images = capImages(record.images)
-      if (images) record.images = images as any
+      if (images) record.images = images
       const toolCalls = capToolCalls(record.toolCalls)
       if (toolCalls) record.toolCalls = toolCalls
       return record
@@ -334,6 +333,13 @@ function stringifyFragment(value: unknown): string {
   return ''
 }
 
+function imageUrlOrData(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (!value || typeof value !== 'object') return ''
+  const image = value as Record<string, unknown>
+  return String(image.url || image.data || '')
+}
+
 function extractImages(content: unknown): MessageImage[] | undefined {
   const images: MessageImage[] = []
   if (Array.isArray(content)) {
@@ -343,13 +349,12 @@ function extractImages(content: unknown): MessageImage[] | undefined {
       if (p.type === 'image_url') {
         const iu = p.image_url as Record<string, unknown> | string | undefined
         if (!iu) continue
-        const url = typeof iu === 'string' ? iu : String((iu as any).url || '')
+        const url = typeof iu === 'string' ? iu : String(iu.url || '')
         if (url) {
           images.push({ url })
         }
       } else if (p.type === 'image') {
-        const iu = p.image as Record<string, unknown> | string | undefined
-        const url = typeof iu === 'string' ? iu : String((iu as any)?.url || (iu as any)?.data || '')
+        const url = imageUrlOrData(p.image)
         if (url) images.push({ url })
       }
     }
@@ -491,19 +496,18 @@ function extractImagesFromDelta(delta: Record<string, unknown>): MessageImage[] 
   if (Array.isArray(delta.images)) {
     for (const img of delta.images) {
       if (!img || typeof img !== 'object') continue
-      const url = String((img as any).url || (img as any).data || '')
+      const url = imageUrlOrData(img)
       if (url) images.push({ url })
     }
   }
   if (Array.isArray(delta.image_url)) {
     for (const iu of delta.image_url) {
-      const url = typeof iu === 'string' ? iu : String((iu as any)?.url || (iu as any)?.data || '')
+      const url = imageUrlOrData(iu)
       if (url) images.push({ url })
     }
   }
   if (delta.image_url && typeof delta.image_url === 'object') {
-    const iu = delta.image_url as Record<string, unknown>
-    const url = String(iu.url || iu.data || '')
+    const url = imageUrlOrData(delta.image_url)
     if (url) images.push({ url })
   }
   return capImages(images)
@@ -645,7 +649,7 @@ function buildMessageList(
       if (msg?.tool_call_id) record.toolCallId = String(msg.tool_call_id)
       if (msg?.name) record.name = String(msg.name)
       const images = extractImages(msg?.content)
-      if (images) (record as any).images = images
+      if (images) record.images = images
       return record
     }),
   )
@@ -1056,7 +1060,7 @@ export class RequestHistoryManager {
   if (thinking) record.thinking = thinking
   if (toolCalls) record.toolCalls = toolCalls
   const images = extractImages(responseContent)
-  if (images) (record as any).images = images
+  if (images) record.images = images
   this.#getThread(requestId).push(record)
   entry.messageCount = this.#getThread(requestId).length
     return true
@@ -1077,7 +1081,7 @@ export class RequestHistoryManager {
       record.thinking = truncateCappedText(assembled.thinking, MAX_CAPTURED_THINKING_CHARS)
     }
     if (assembled.toolCalls.length > 0) record.toolCalls = assembled.toolCalls
-    if (assembled.images) (record as any).images = assembled.images
+    if (assembled.images) record.images = assembled.images
     this.#getThread(requestId).push(record)
     entry.messageCount = this.#getThread(requestId).length
     return true
@@ -1137,8 +1141,8 @@ export class RequestHistoryManager {
 
     const deltaImages = extractImagesFromDelta(payload)
     if (deltaImages) {
-      (message as any).images = [
-        ...((message as any).images ?? []),
+      message.images = [
+        ...(message.images ?? []),
         ...deltaImages,
       ].slice(0, MAX_IMAGES_PER_MESSAGE * 2)
     }

@@ -31,8 +31,6 @@ function makeDiscovery(
   nodes: Record<string, Record<string, ModelProfileData>>,
 ): DiscoveryManager {
   const dm = new DiscoveryManager({ ollamaNodes: [] })
-  ;(dm as any).getScanStatus = () => ({ inProgress: false, lastScanMs: Date.now(), lastScanAgo: 0 })
-  ;(dm as any).discoverNetworkNodes = async () => {}
   for (const [host, models] of Object.entries(nodes)) {
     const node = new NodeInfo(host, false)
     node.reachable = true

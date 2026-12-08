@@ -61,14 +61,6 @@ function createDiscoveryManager(
   } as unknown as DiscoveryManager
 }
 
-async function startServer(app: Express): Promise<string> {
-  const server = http.createServer(app)
-  server.listen(0)
-  await once(server, 'listening')
-  const { port } = server.address() as { port: number }
-  return `http://127.0.0.1:${port}`
-}
-
 describe('Ollama model discovery endpoints (/api/tags, /api/show)', () => {
   let baseUrl: string
   let server: http.Server
@@ -91,7 +83,10 @@ describe('Ollama model discovery endpoints (/api/tags, /api/show)', () => {
       createDiscoveryManager(reachable, decisionModel, cloudConfigured, thinking),
     )
     server = http.createServer(app)
-    baseUrl = await startServer(app)
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address() as { port: number }
+    baseUrl = `http://127.0.0.1:${port}`
   }
 
   it('resolves the model from the OpenAI-style `model` field', async () => {

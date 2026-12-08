@@ -130,6 +130,7 @@ export function saveMetrics(
         (m.recentTps || 0) === 0 &&
         (m.recentTtft || 0) === 0 &&
         (m.recentLoadMs || 0) === 0 &&
+        (m.totalRequests || 0) === 0 &&
         (m.failures || 0) === 0 &&
         (m.measuredFootprint || 0) === 0
       ) continue

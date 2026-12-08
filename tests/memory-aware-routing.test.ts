@@ -2,6 +2,7 @@
 // where loading it would evict a hot one, and must be a no-op when no node
 // memory is configured.
 import { describe, it, expect } from '@jest/globals'
+import assert from 'node:assert/strict'
 import { RequestRouter } from '../src/request-router.js'
 import { LoadManager } from '../src/load-manager.js'
 import { DiscoveryManager } from '../src/discovery-manager.js'
@@ -14,7 +15,6 @@ const BOX = 'http://192.168.1.30:11434'
 
 function makeRouter(nodeMemory: string | undefined) {
   const dm = new DiscoveryManager({ ollamaNodes: [], nodeMemory: parseNodeMemoryGb(nodeMemory) })
-  ;(dm as any).getScanStatus = () => ({ inProgress: false, lastScanMs: Date.now(), lastScanAgo: 0 })
   for (const host of [MAC, BOX]) {
     const node = new NodeInfo(host)
     node.reachable = true
@@ -39,26 +39,29 @@ const chat = (model: string) => ({ model, messages: [{ role: 'user', content: 'h
 describe('RequestRouter — memory-aware co-location', () => {
   it('routes a big cold model to the node with room instead of evicting the hot one', async () => {
     const router = makeRouter(`${MAC}=24,${BOX}=64`)
-    const result = (await router.selectForChat(chat('gpt-oss:20b'))) as any[]
+    const result = await router.selectForChat(chat('gpt-oss:20b'))
+    assert.ok(result?.length)
     expect(result[0].nodeHost).toBe(BOX)
     const onMac = result.find((c) => c.nodeHost === MAC)
-    expect(onMac.rationale.factors.find((f: any) => f.id === 'eviction').points).toBeLessThan(0)
-    expect(onMac.rationale.factors.find((f: any) => f.id === 'eviction').detail).toContain('nimble-v3:9b')
+    expect(onMac?.rationale?.factors.find((f) => f.id === 'eviction')?.points).toBeLessThan(0)
+    expect(onMac?.rationale?.factors.find((f) => f.id === 'eviction')?.detail).toContain('nimble-v3:9b')
   })
 
   it('does not penalize a small model that fits alongside the hot one', async () => {
     const router = makeRouter(`${MAC}=24,${BOX}=64`)
-    const result = (await router.selectForChat(chat('gemma4:e2b'))) as any[]
+    const result = await router.selectForChat(chat('gemma4:e2b'))
+    assert.ok(result?.length)
     for (const c of result) {
-      expect(c.rationale.factors.find((f: any) => f.id === 'eviction').points).toBe(0)
+      expect(c.rationale?.factors.find((f) => f.id === 'eviction')?.points).toBe(0)
     }
   })
 
   it('applies no penalty anywhere when no node memory is configured', async () => {
     const router = makeRouter(undefined)
-    const result = (await router.selectForChat(chat('gpt-oss:20b'))) as any[]
+    const result = await router.selectForChat(chat('gpt-oss:20b'))
+    assert.ok(result?.length)
     for (const c of result) {
-      expect(c.rationale.factors.find((f: any) => f.id === 'eviction').points).toBe(0)
+      expect(c.rationale?.factors.find((f) => f.id === 'eviction')?.points).toBe(0)
     }
   })
 })

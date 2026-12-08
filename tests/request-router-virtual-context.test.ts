@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, jest } from '@jest/globals'
+import { describe, it, expect, beforeEach } from '@jest/globals'
 import { RequestRouter, VIRTUAL_MODELS } from '../src/request-router.js'
 import { LoadManager } from '../src/load-manager.js'
 import { DiscoveryManager } from '../src/discovery-manager.js'
@@ -14,12 +14,6 @@ function makeDiscovery(
     ollamaNodes: [],
     ...(cloudConfigured ? { cloudUrl: 'http://cloud:11434', cloudApiKey: 'test-key' } : {}),
   })
-  ;(dm as any).getScanStatus = () => ({
-    inProgress: false,
-    lastScanMs: Date.now(),
-    lastScanAgo: 0,
-  })
-  ;(dm as any).discoverNetworkNodes = jest.fn(async () => {})
   const cloudSet = new Set(cloudHosts)
   for (const [host, models] of Object.entries(nodes)) {
     const node = new NodeInfo(host, cloudSet.has(host))

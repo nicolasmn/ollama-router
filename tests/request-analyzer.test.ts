@@ -4,6 +4,14 @@ import { RequestAnalyzer } from '../src/request-analyzer.js'
 const analyzer = new RequestAnalyzer()
 
 describe('RequestAnalyzer', () => {
+  it('keeps mentions of tools, images and audio separate from required capabilities', () => {
+    const result = analyzer.analyze({
+      model: 'vision-audio-tools',
+      messages: [{ role: 'user', content: 'Explain how to call a tool to generate an image and audio.' }],
+    }, 'chat')
+    expect(result).toMatchObject({ needsTools: false, needsVision: false, needsAudio: false })
+  })
+
   describe('embeddings', () => {
     it('detects embedding requests', () => {
       const result = analyzer.analyze({ input: 'hello' }, 'embeddings')

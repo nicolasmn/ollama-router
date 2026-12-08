@@ -26,8 +26,7 @@ import { makeRequestId } from './request-helpers.js'
 
 const logger = pino()
 
-const AUDIO_TASK_TYPES = ['speech', 'transcription', 'translation'] as const
-type AudioTaskType = (typeof AUDIO_TASK_TYPES)[number]
+type AudioTaskType = 'speech' | 'transcription' | 'translation'
 
 function readRawBody(req: Request): Promise<Buffer> {
   return new Promise((resolve, reject) => {

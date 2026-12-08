@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, jest } from '@jest/globals'
+import assert from 'node:assert/strict'
 import { RequestRouter } from '../src/request-router.js'
 import { LoadManager } from '../src/load-manager.js'
 import { DiscoveryManager } from '../src/discovery-manager.js'
@@ -27,12 +28,6 @@ function makeDiscovery(
     ollamaNodes: [],
     ...(cloudConfigured ? { cloudUrl: 'http://cloud:11434', cloudApiKey: 'test-key' } : {}),
   })
-  ;(dm as any).getScanStatus = () => ({
-    inProgress: false,
-    lastScanMs: Date.now(),
-    lastScanAgo: 0,
-  })
-  ;(dm as any).discoverNetworkNodes = jest.fn(async () => {})
   const cloudSet = new Set(cloudHosts)
   for (const [host, models] of Object.entries(nodes)) {
     const node = new NodeInfo(host, cloudSet.has(host))
@@ -87,15 +82,29 @@ describe('RequestRouter', () => {
   })
 
   describe('selectForChat', () => {
+    it('filters ineligible hosts before computing their score', async () => {
+      const discovery = makeDiscovery({
+        'http://text': { 'text-only': {} },
+        'http://vision': { 'multimodal': { supportsVision: true } },
+      })
+      const utilization = jest.spyOn(loadManager, 'getUtilization')
+      const result = await new RequestRouter(discovery, loadManager).selectForChat({
+        model: 'auto', images: ['image-data'], messages: [],
+      })
+      expect(result?.map(candidate => candidate.nodeHost)).toEqual(['http://vision'])
+      expect(utilization).toHaveBeenCalledWith('http://vision')
+      expect(utilization).not.toHaveBeenCalledWith('http://text')
+    })
+
     it('returns candidates for simple request', async () => {
       const result = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
       })
       expect(Array.isArray(result)).toBe(true)
-      expect((result as unknown[]).length).toBeGreaterThan(0)
-      expect((result as any)[0]).toMatchObject({ nodeHost: expect.any(String), modelName: expect.any(String) })
-      expect((result as any)[0].rationale.factors.length).toBeGreaterThan(0)
+      assert.ok(result?.length)
+      expect(result[0]).toMatchObject({ nodeHost: expect.any(String), modelName: expect.any(String) })
+      expect(result[0].rationale?.factors.length).toBeGreaterThan(0)
     })
 
     it('returns array even for streaming request', async () => {
@@ -104,9 +113,9 @@ describe('RequestRouter', () => {
         messages: [{ role: 'user', content: 'hi' }],
         stream: true,
       })
-      expect(result).not.toBeNull()
+      assert.ok(result?.length)
       expect(Array.isArray(result)).toBe(true)
-      expect((result as any)[0]).toMatchObject({ nodeHost: expect.any(String), modelName: expect.any(String) })
+      expect(result[0]).toMatchObject({ nodeHost: expect.any(String), modelName: expect.any(String) })
     })
 
     it('filters to tool-capable models when tools present', async () => {
@@ -114,9 +123,8 @@ describe('RequestRouter', () => {
         model: 'auto',
         messages: [{ role: 'user', content: 'use a tool' }],
         tools: [{ type: 'function', function: { name: 'get_time' } }],
-      }) as any[]
-      expect(Array.isArray(result)).toBe(true)
-      expect(result.length).toBeGreaterThan(0)
+      })
+      assert.ok(result?.length)
       for (const c of result) expect(c.modelInfo.profile.supportsTools).toBe(true)
     })
 
@@ -124,8 +132,8 @@ describe('RequestRouter', () => {
       const result = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'Erkläre bitte die Unterschiede zwischen Caching im Browser und im CDN und gib mir eine kurze Empfehlung.' }],
-      }) as any[]
-      expect(Array.isArray(result)).toBe(true)
+      })
+      assert.ok(result?.length)
       expect(result[0].modelName).not.toBe('gemma4:26b')
     })
 
@@ -133,8 +141,8 @@ describe('RequestRouter', () => {
       const result = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'Please debug this function and explain the bug: function add(a, b) { return a - b }' }],
-      }) as any[]
-      expect(Array.isArray(result)).toBe(true)
+      })
+      assert.ok(result?.length)
       expect(result[0].modelName).toBe('gemma4:26b')
     })
 
@@ -157,14 +165,15 @@ describe('RequestRouter', () => {
       const result = await router.selectForChat({
         model: 'qwen2.5:1.5b',
         messages: [{ role: 'user', content: 'hi' }],
-      }) as any[]
-      expect(Array.isArray(result)).toBe(true)
+      })
+      assert.ok(result?.length)
       expect(result[0].modelName).toBe('qwen2.5:1.5b')
     })
 
     it('resolves a tagless model to the installed tag', async () => {
       const body = { model: 'qwen2.5', messages: [{ role: 'user', content: 'hi' }] }
-      const result = await router.selectForChat(body) as any[]
+      const result = await router.selectForChat(body)
+      assert.ok(result?.length)
       expect(result[0].modelName).toBe('qwen2.5:1.5b')
       // Raw forwarding relies on the original body/model pair staying in sync.
       expect(body.model).toBe('qwen2.5')
@@ -181,16 +190,17 @@ describe('RequestRouter', () => {
         role: i % 2 === 0 ? 'user' : 'assistant',
         content: 'hi',
       }))
-      const result = await router.selectForChat({ model: 'auto', messages }) as any[]
-      expect(Array.isArray(result)).toBe(true)
-      expect(result[0].rationale.profile.kind).toBe('complex')
+      const result = await router.selectForChat({ model: 'auto', messages })
+      assert.ok(result?.length)
+      expect(result[0].rationale?.profile.kind).toBe('complex')
     })
 
     it('excludes embedding models from chat requests', async () => {
       const result = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
-      }) as any[]
+      })
+      assert.ok(result?.length)
       for (const c of result) expect(c.modelInfo.profile.isEmbedding).toBe(false)
     })
 
@@ -199,9 +209,8 @@ describe('RequestRouter', () => {
         model: 'auto',
         messages: [{ role: 'user', content: 'what is in this image?' }],
         images: ['iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=='],
-      }) as any[]
-      expect(Array.isArray(result)).toBe(true)
-      expect(result.length).toBeGreaterThan(0)
+      })
+      assert.ok(result?.length)
       for (const c of result) expect(c.modelInfo.profile.supportsVision).toBe(true)
     })
 
@@ -211,8 +220,8 @@ describe('RequestRouter', () => {
         messages: [
           { role: 'user', content: 'what is in this image?', images: ['iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=='] },
         ],
-      }) as any[]
-      expect(Array.isArray(result)).toBe(true)
+      })
+      assert.ok(result?.length)
       for (const c of result) expect(c.modelInfo.profile.supportsVision).toBe(true)
     })
 
@@ -229,8 +238,8 @@ describe('RequestRouter', () => {
             ],
           },
         ],
-      }) as any[]
-      expect(Array.isArray(result)).toBe(true)
+      })
+      assert.ok(result?.length)
       for (const c of result) expect(c.modelInfo.profile.supportsVision).toBe(true)
     })
 
@@ -239,36 +248,40 @@ describe('RequestRouter', () => {
         model: 'auto',
         messages: [{ role: 'user', content: 'running thread turn one' }],
       }
-      const first = (await router.selectForChat(body)) as any[]
-      const second = (await router.selectForChat(body)) as any[]
-      expect(second).not.toBeNull()
+      const first = await router.selectForChat(body)
+      assert.ok(first?.length)
+      const second = await router.selectForChat(body)
+      assert.ok(second?.length)
       expect(second[0].modelName).toBe(first[0].modelName)
       expect(second[0].nodeHost).toBe(first[0].nodeHost)
     })
 
     it('does not collide cache entries across different models', async () => {
-      const a = (await router.selectForChat({
+      const a = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
-      const b = (await router.selectForChat({
+      })
+      assert.ok(a?.length)
+      const b = await router.selectForChat({
         model: 'qwen2.5:1.5b',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
+      })
+      assert.ok(b?.length)
+      expect(b).not.toBe(a)
       expect(b[0].modelName).toBe('qwen2.5:1.5b')
     })
   })
 
   describe('selectForEmbeddings', () => {
     it('routes to embedding model', async () => {
-      const result = await router.selectForEmbeddings({ model: 'auto', input: 'hello' }) as any[]
-      expect(Array.isArray(result)).toBe(true)
-      expect(result.length).toBeGreaterThan(0)
+      const result = await router.selectForEmbeddings({ model: 'auto', input: 'hello' })
+      assert.ok(result?.length)
       for (const c of result) expect(c.modelInfo.profile.isEmbedding).toBe(true)
     })
 
     it('resolves a tagless embedding model to :latest', async () => {
-      const result = await router.selectForEmbeddings({ model: 'nomic-embed-text', input: 'hello' }) as any[]
+      const result = await router.selectForEmbeddings({ model: 'nomic-embed-text', input: 'hello' })
+      assert.ok(result?.length)
       expect(result[0].modelName).toBe('nomic-embed-text:latest')
     })
   })
@@ -286,10 +299,11 @@ describe('RequestRouter', () => {
       })
       const r = new RequestRouter(discovery, new LoadManager({ maxConcurrentPerNode: 3 }))
       for (const model of ['auto', 'auto-fast']) {
-        const result = (await r.selectForChat({
+        const result = await r.selectForChat({
           model,
           messages: [{ role: 'user', content: 'hi' }],
-        })) as any[]
+        })
+        assert.ok(result?.length)
         expect(result.map((c) => c.modelName)).toEqual(['gemma4:26b'])
       }
     })
@@ -300,9 +314,9 @@ describe('RequestRouter', () => {
       const result = await router.selectForChat({
         model: 'auto-fast',
         messages: [{ role: 'user', content: 'hi' }],
-      }) as any[]
-      expect(result).not.toBeNull()
-      expect(result[0].rationale.profile.kind).toBe('fast')
+      })
+      assert.ok(result?.length)
+      expect(result[0].rationale?.profile.kind).toBe('fast')
       expect(result[0].modelName).not.toBe('gemma4:26b')
     })
   })
@@ -315,7 +329,8 @@ describe('RequestRouter', () => {
       const result = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
-      }) as any[]
+      })
+      assert.ok(result?.length)
       for (const c of result) expect(c.nodeHost).not.toBe('http://node-a:11434')
     })
   })
@@ -430,11 +445,12 @@ describe('RequestRouter', () => {
       const lm = new LoadManager({ maxConcurrentPerNode: 3 })
       lm.setUnlimited('http://cloud:11434')
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
-      const hosts = result.map((c: any) => c.nodeHost)
+      })
+      assert.ok(result?.length)
+      const hosts = result.map((c) => c.nodeHost)
       expect(hosts).toContain('http://cloud:11434')
     })
 
@@ -461,10 +477,11 @@ describe('RequestRouter', () => {
       const lm = new LoadManager({ maxConcurrentPerNode: 3 })
       lm.setUnlimited('http://cloud:11434')
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto-local',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
+      })
+      assert.ok(result?.length)
       for (const c of result) expect(c.nodeHost).not.toBe('http://cloud:11434')
     })
 
@@ -522,11 +539,12 @@ describe('RequestRouter', () => {
       const lm = new LoadManager({ maxConcurrentPerNode: 3 })
       lm.setUnlimited('http://cloud:11434')
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
         stream: true,
-      })) as any[]
+      })
+      assert.ok(result?.length)
       expect(result[0].nodeHost).toBe('http://cloud:11434')
     })
 
@@ -561,11 +579,12 @@ describe('RequestRouter', () => {
       const lm = new LoadManager({ maxConcurrentPerNode: 3 })
       lm.setUnlimited('http://cloud:11434')
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
         stream: true,
-      })) as any[]
+      })
+      assert.ok(result?.length)
       expect(result[0].nodeHost).toBe('http://local:11434')
     })
 
@@ -594,12 +613,11 @@ describe('RequestRouter', () => {
       const lm = new LoadManager({ maxConcurrentPerNode: 3 })
       lm.setUnlimited('http://cloud:11434')
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto-think',
         messages: [{ role: 'user', content: 'think hard' }],
-      })) as any[]
-      expect(result).not.toBeNull()
-      expect(result.length).toBeGreaterThan(0)
+      })
+      assert.ok(result?.length)
       for (const c of result)
         expect(c.modelInfo.profile.supportsThinking).toBe(true)
     })
@@ -627,11 +645,12 @@ describe('RequestRouter', () => {
       lm.incrementLoad('http://node-busy:11434')
       lm.incrementLoad('http://node-busy:11434') // utilisation = 2/3
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
         stream: true,
-      })) as any[]
+      })
+      assert.ok(result?.length)
       expect(result[0].nodeHost).toBe('http://node-idle:11434')
     })
 
@@ -657,10 +676,11 @@ describe('RequestRouter', () => {
       lm.incrementLoad('http://node-full:11434')
       lm.incrementLoad('http://node-full:11434') // at hard cap
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
+      })
+      assert.ok(result?.length)
       for (const c of result)
         expect(c.nodeHost).not.toBe('http://node-full:11434')
     })
@@ -694,11 +714,12 @@ describe('RequestRouter', () => {
       )
       const lm = new LoadManager({ maxConcurrentPerNode: 3 })
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
         stream: true,
-      })) as any[]
+      })
+      assert.ok(result?.length)
       expect(result[0].modelName).toBe('model-warm')
     })
 
@@ -731,11 +752,12 @@ describe('RequestRouter', () => {
       )
       const lm = new LoadManager({ maxConcurrentPerNode: 3 })
       const r = new RequestRouter(discovery, lm)
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
         stream: true,
-      })) as any[]
+      })
+      assert.ok(result?.length)
       expect(result[0].nodeHost).toBe('http://node-warm:11434')
     })
 
@@ -777,10 +799,11 @@ describe('RequestRouter', () => {
       const lm = new LoadManager({ maxConcurrentPerNode: 3 })
       const r = new RequestRouter(discovery, lm)
       // Requesting model-needs-load: node-b should win because node-a needs to evict model-hot first
-      const result = (await r.selectForChat({
+      const result = await r.selectForChat({
         model: 'model-needs-load',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
+      })
+      assert.ok(result?.length)
       expect(result[0].nodeHost).toBe('http://node-b:11434')
     })
   })

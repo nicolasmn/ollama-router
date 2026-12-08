@@ -52,9 +52,8 @@ function makeHttpResponse(
   mockRequest.mockResolvedValue({
     statusCode,
     headers,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     body: {
-      dump: jest.fn<(...args: any[]) => any>().mockResolvedValue(undefined),
+      dump: jest.fn(async () => {}),
     },
   })
 }

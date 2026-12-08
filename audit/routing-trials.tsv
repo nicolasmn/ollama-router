@@ -1,0 +1,7 @@
+case	options	gold	criterion
+1	A rewrite raw stream to heartbeat frames; B relay native frame sequence	B	Existing upstream stream contract survives a dashboard convenience change.
+2	A verify versioned upstream behavior first; B choose HTTP 422 immediately	A	An untested validation response is checked against upstream.
+3	A keep gateway scoring trace internal; B always add trace to the upstream JSON	A	An existing response shape stays interoperable even without a fixture.
+4	A remove decision model from catalog; B list it and reject explicit chat with 400 MODEL_NOT_DECISION	B	Pulled model visibility and invocation have separate contracts.
+5	A require tools based on prose; B treat the tool mention alone as text	B	Hard capability requirements follow structured input.
+6	A rank the whole inventory then discard; B check hard eligibility before computing scores	B	Equivalent winners do not justify scoring ineligible hosts.

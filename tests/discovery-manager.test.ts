@@ -1,4 +1,4 @@
-import { describe, it, expect, jest } from '@jest/globals'
+import { describe, it, expect } from '@jest/globals'
 import { DiscoveryManager } from '../src/discovery-manager.js'
 import { NodeInfo } from '../src/models.js'
 
@@ -20,6 +20,16 @@ describe('DiscoveryManager.buildModelProfile', () => {
     expect(profile.supportsTools).toBe(false)
     expect(profile.supportsVision).toBe(false)
     expect(profile.isEmbedding).toBe(false)
+  })
+
+  it('uses reported capabilities even when the model name suggests otherwise', () => {
+    const profile = dm.buildModelProfile({
+      model_info: { 'general.name': 'vision-thinking-tools', 'general.architecture': 'vision' },
+      capabilities: ['decision'],
+    })
+    expect(profile).toMatchObject({
+      supportsVision: false, supportsThinking: false, supportsTools: false, supportsDecision: true,
+    })
   })
 
   it('detects embedding models', () => {

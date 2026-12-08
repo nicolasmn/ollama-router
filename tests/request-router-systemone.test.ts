@@ -1,5 +1,6 @@
 // request-router-systemone.test.ts — /v1/systemone routes ONLY decision models
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals'
+import assert from 'node:assert/strict'
 import type { Response } from 'express'
 import { RequestRouter } from '../src/request-router.js'
 import { maxChoiceCriteria } from '../src/request-router.js'
@@ -16,12 +17,6 @@ function makeDiscovery(
   nodes: Record<string, Record<string, ModelProfileData>>,
 ): DiscoveryManager {
   const dm = new DiscoveryManager({ ollamaNodes: [] })
-  ;(dm as any).getScanStatus = () => ({
-    inProgress: false,
-    lastScanMs: Date.now(),
-    lastScanAgo: 0,
-  })
-  ;(dm as any).discoverNetworkNodes = jest.fn(async () => {})
   for (const [host, models] of Object.entries(nodes)) {
     const node = new NodeInfo(host, false)
     node.reachable = true
@@ -186,9 +181,8 @@ describe('selectForSystemone', () => {
       model: 'auto',
       state: { input: 'x' },
       questions: [{ id: 'q1', type: 'choice' }],
-    }) as any[]
-    expect(Array.isArray(result)).toBe(true)
-    expect(result.length).toBeGreaterThan(0)
+    })
+    assert.ok(result?.length)
     for (const c of result) {
       expect(c.modelInfo.profile.supportsDecision).toBe(true)
     }
@@ -223,9 +217,8 @@ describe('selectForSystemone', () => {
       model: 'decision-base:2b',
       state: { input: 'x' },
       questions: [{ id: 'q1', type: 'choice' }],
-    }) as any[]
-    expect(Array.isArray(result)).toBe(true)
-    expect(result.length).toBeGreaterThan(0)
+    })
+    assert.ok(result?.length)
     for (const c of result) {
       expect(c.modelName).toBe('decision-base:2b')
       expect(c.nodeHost).toMatch(/^http:\/\/node-[ab]:11434$/)
@@ -466,9 +459,8 @@ describe('selectForChat (decision capability isolation)', () => {
     const result = await router.selectForChat({
       model: 'auto',
       messages: [{ role: 'user', content: 'hi' }],
-    }) as any[]
-    expect(Array.isArray(result)).toBe(true)
-    expect(result.length).toBeGreaterThan(0)
+    })
+    assert.ok(result?.length)
     for (const c of result) {
       expect(c.modelInfo.profile.supportsDecision).toBe(false)
     }

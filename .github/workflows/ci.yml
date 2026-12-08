@@ -17,23 +17,20 @@ jobs:
     steps:
       - uses: actions/checkout@v6.0.2
 
-      - name: Setup Node.js ${{ matrix.node-version }})
+      - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v6.4.0
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
 
-      - name: Sync lockfile
-        run: npm install --package-lock-only
-
       - name: Install dependencies
         run: npm ci
 
-      - name: Run tests
-        run: npm test
+      - name: Check types, lint, and tests
+        run: npm run check
 
-      - name: Type check
-        run: npm run typecheck
+      - name: Build production assets
+        run: npm run build
 
-      - name: Lint
-        run: npm run lint
+      - name: Load the built application and dashboard
+        run: node --input-type=module -e "import './dist/src/app.js'"
