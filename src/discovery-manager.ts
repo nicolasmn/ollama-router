@@ -1,17 +1,13 @@
 // discovery-manager.ts - Discovers, probes, and tracks Ollama nodes
-import { NodeInfo, ModelInfo, ModelProfile } from './models.js'
-import type { LoadedModel, ThinkingMetadata } from './models.js'
-import { resolveNodeMemoryBytes } from './config.js'
-import type { NodeMemoryEntry } from './config.js'
-import { effectiveLoadedLimit, observeLoadedSnapshot, resolveNodeMemory } from './node-memory.js'
-import type { MemorySource } from './node-memory.js'
+import {
+  NodeInfo, ModelInfo, ModelProfile, effectiveLoadedLimit, observeLoadedSnapshot, resolveNodeMemory,
+  type LoadedModel, type MemorySource, type ThinkingMetadata,
+} from './models.js'
+import { resolveNodeMemoryBytes, type NodeMemoryEntry } from './config.js'
 import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint } from './routing-score.js'
 import { createLogger } from './logger.js'
-import { MetricsStore } from './metrics-store.js'
-import type { PersistedModelMetrics } from './metrics-store.js'
-import { NetworkScanner } from './network-scanner.js'
-import { networkInterfaces } from 'node:os'
-import { arpLookup, sendWakeOnLan, extractIp } from './wol.js'
+import { MetricsStore, type PersistedModelMetrics } from './metrics-store.js'
+import { NetworkScanner, getSelfAddresses, arpLookup, sendWakeOnLan, extractIp } from './network.js'
 import type { AnalysisResult } from './request-analyzer.js'
 
 const logger = createLogger('discovery')
@@ -23,17 +19,6 @@ const PROBE_BODY_TIMEOUT = 15_000
 const MODEL_SHOW_BODY_TIMEOUT = 20_000
 /** Interval (ms) to ping a woken node to prevent macOS from re-sleeping it. */
 const KEEP_ALIVE_INTERVAL_MS = 25_000
-
-/** Collect all non-loopback IPv4/IPv6 addresses assigned to this machine. */
-function getSelfAddresses(): Set<string> {
-  const addrs = new Set<string>()
-  for (const ifaces of Object.values(networkInterfaces())) {
-    for (const iface of ifaces ?? []) {
-      if (!iface.internal) addrs.add(iface.address)
-    }
-  }
-  return addrs
-}
 
 export interface ScanStatus {
   inProgress: boolean

@@ -123,48 +123,23 @@ export interface NodeMemoryLearning {
 }
 
 export class ModelInfo {
-  name: string
-  family: string
-  size: number
-  profile: ModelProfile
-  recentLatency: number
-  recentTps: number
-  /** EMA of time to first token, ms; 0 = not yet measured. */
-  recentTtft: number
-  /** EMA of model load duration, ms; 0 = not yet measured. */
-  recentLoadMs: number
-  /** Max choice criteria this model accepts for /v1/systemone (learned from
-   *  upstream 400s); 0 = unknown — upstream decision models enforce
-   *  model-specific caps the router cannot query directly. */
-  systemoneMaxCriteria: number
-  failures: number
-  totalRequests: number
-  status: string
-  lastSeen: number
-  lastRoutingEndpoint: string | null
-  lastRoutedAt: number
-  /** In-memory bytes measured via /api/ps the last time this model was seen
-   *  loaded on this node; 0 = never observed loaded. */
-  measuredFootprint: number
+  recentLatency = 0
+  recentTps = 0
+  /** Time to first token and load duration in ms; zero until measured. */
+  recentTtft = 0
+  recentLoadMs = 0
+  /** Learned from upstream decision-model 400 responses. */
+  systemoneMaxCriteria = 0
+  failures = 0
+  totalRequests = 0
+  status = 'idle'
+  lastSeen = 0
+  lastRoutingEndpoint: string | null = null
+  lastRoutedAt = 0
+  /** Resident bytes from the last /api/ps observation. */
+  measuredFootprint = 0
 
-  constructor(name: string, family: string, size: number, profile: ModelProfile) {
-    this.name = name
-    this.family = family
-    this.size = size
-    this.profile = profile
-    this.recentLatency = 0
-    this.recentTps = 0
-    this.recentTtft = 0
-    this.recentLoadMs = 0
-    this.systemoneMaxCriteria = 0
-    this.failures = 0
-    this.totalRequests = 0
-    this.status = 'idle'
-    this.lastSeen = 0
-    this.lastRoutingEndpoint = null
-    this.lastRoutedAt = 0
-    this.measuredFootprint = 0
-  }
+  constructor(public name: string, public family: string, public size: number, public profile: ModelProfile) {}
 }
 
 export interface NodeInfoJSON {
@@ -180,34 +155,17 @@ export interface NodeInfoJSON {
 }
 
 export class NodeInfo {
-  host: string
-  reachable: boolean
-  lastSeen: number
-  failures: number
-  lastFailure: number
-  activeRequests: number
-  models: Map<string, ModelInfo>
-  /** True when this node is the ollama.com cloud endpoint. Requires auth header. */
-  cloud: boolean
-  /** Learned MAC address via ARP — null until node has been seen at least once. */
-  mac: string | null
-  /** Loaded-model snapshot from /api/ps; null = unknown (not polled yet or the poll failed). */
-  loaded: LoadedState | null
-  memory: NodeMemoryLearning
+  reachable = false
+  lastSeen = 0
+  failures = 0
+  lastFailure = 0
+  activeRequests = 0
+  models = new Map<string, ModelInfo>()
+  mac: string | null = null
+  loaded: LoadedState | null = null
+  memory: NodeMemoryLearning = { fitBytes: 0, noFitBytes: 0, maxLoaded: 0, maxSeenLoaded: 0, lastSnapshot: null }
 
-  constructor(host: string, cloud = false) {
-    this.host = host
-    this.reachable = false
-    this.lastSeen = 0
-    this.failures = 0
-    this.lastFailure = 0
-    this.activeRequests = 0
-    this.models = new Map()
-    this.cloud = cloud
-    this.mac = null
-    this.loaded = null
-    this.memory = { fitBytes: 0, noFitBytes: 0, maxLoaded: 0, maxSeenLoaded: 0, lastSnapshot: null }
-  }
+  constructor(public host: string, public cloud = false) {}
 }
 
 export function resolveModelName(requested: string, knownNames: Iterable<string>): string {
@@ -216,4 +174,74 @@ export function resolveModelName(requested: string, knownNames: Iterable<string>
   if (known.has(`${requested}:latest`)) return `${requested}:latest`
   for (const name of known) if (name.startsWith(`${requested}:`)) return name
   return requested
+}
+
+/** Ollama's default OLLAMA_MAX_LOADED_MODELS per GPU; the GPU count is invisible to the router. */
+export const DEFAULT_MAX_LOADED_MODELS = 3
+
+export type MemorySource = 'config' | 'learned'
+
+const sum = (models: readonly LoadedModel[], pick: (m: LoadedModel) => number): number =>
+  models.reduce((total, m) => total + pick(m), 0)
+
+/**
+ * Folds a successful /api/ps snapshot into the node's learned state.
+ *
+ * An eviction event is a model that vanished before its expiry together with a
+ * new model appearing since the previous snapshot. If that combined size had
+ * already fitted before, memory cannot be the reason: Ollama's loaded-model
+ * limit forced it (→ maxLoaded). Below the limit, only memory explains it
+ * (→ noFitBytes). At the limit both could, so nothing is learned. A vanish
+ * without a new model is an explicit unload or expiry and teaches nothing.
+ */
+export function observeLoadedSnapshot(
+  memory: NodeMemoryLearning,
+  models: readonly LoadedModel[],
+  now: number = Date.now(),
+): void {
+  const previous = memory.lastSnapshot
+  if (previous) {
+    const names = new Set(models.map((m) => m.name))
+    const previousNames = new Set(previous.map((m) => m.name))
+    const vanishedEarly = previous.some((m) => !names.has(m.name) && m.expiresAt > now)
+    const appeared = models.filter((m) => !previousNames.has(m.name))
+    if (vanishedEarly && appeared.length > 0) {
+      const needed = sum(previous, (m) => m.size) + sum(appeared, (m) => m.size)
+      if (needed <= memory.fitBytes) memory.maxLoaded = previous.length
+      else if (previous.length < effectiveLoadedLimit(memory)) learnNoFit(memory, needed)
+    }
+  }
+
+  const partialOffload = models.some((m) => m.sizeVram > 0 && m.sizeVram < m.size)
+  if (partialOffload) {
+    // Part of a model sits in CPU memory, so the GPU is full; Σ size would overstate what fits.
+    learnNoFit(memory, sum(models, (m) => m.sizeVram))
+  } else {
+    memory.fitBytes = Math.max(memory.fitBytes, sum(models, (m) => m.size))
+    // A total believed not to fit just did (misread event, or the node gained memory): forget it.
+    if (memory.noFitBytes > 0 && memory.fitBytes >= memory.noFitBytes) memory.noFitBytes = 0
+  }
+  memory.maxSeenLoaded = Math.max(memory.maxSeenLoaded, models.length)
+  memory.lastSnapshot = [...models]
+}
+
+function learnNoFit(memory: NodeMemoryLearning, bytes: number): void {
+  if (!(bytes > 0)) return
+  memory.noFitBytes = memory.noFitBytes > 0 ? Math.min(memory.noFitBytes, bytes) : bytes
+}
+
+/** Configured capacity wins; otherwise the learned "did not fit" total; otherwise unknown. */
+export function resolveNodeMemory(
+  memory: NodeMemoryLearning,
+  configuredBytes: number | null,
+): { bytes: number | null; source: MemorySource | null } {
+  if (configuredBytes !== null) return { bytes: configuredBytes, source: 'config' }
+  if (memory.noFitBytes > 0) return { bytes: memory.noFitBytes, source: 'learned' }
+  return { bytes: null, source: null }
+}
+
+/** Learned limit if known, else the Ollama default raised to the most models ever seen loaded together. */
+export function effectiveLoadedLimit(memory: NodeMemoryLearning): number {
+  const floor = memory.maxLoaded > 0 ? memory.maxLoaded : DEFAULT_MAX_LOADED_MODELS
+  return Math.max(floor, memory.maxSeenLoaded)
 }

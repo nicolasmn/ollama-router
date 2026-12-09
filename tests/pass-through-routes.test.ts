@@ -1,14 +1,15 @@
-import { describe, it, expect, afterEach, jest } from '@jest/globals'
+import { postJson, startServer, close, listen, serverUrl } from './fixtures.js'
+import type { RequestRouter } from '../src/request-router.js'
+import { json as readJson } from 'node:stream/consumers'
+import { describe, it, expect, afterEach, jest, beforeAll, afterAll } from '@jest/globals'
 import express, { type Express } from 'express'
 import http from 'node:http'
-import { once } from 'node:events'
-import { setupChatRoutes } from '../src/routes/chat.js'
-import { setupResponsesRoutes } from '../src/routes/responses.js'
-import { setupMessagesRoutes } from '../src/routes/messages.js'
-import { setupOllamaInferenceRoutes } from '../src/routes/ollama-inference.js'
+import { createRoutes, isJsonOnlyEndpoint, normalizeJsonContentType } from '../src/app.js'
 import type { DiscoveryManager } from '../src/discovery-manager.js'
-import type { LoadManager } from '../src/load-manager.js'
+import type { LoadManager } from '../src/routing-state.js'
 import type { RequestHistoryManager } from '../src/request-history.js'
+import { setupOllamaRoutes } from '../src/routes/ollama.js'
+import { ModelInfo, ModelProfile, type NodeInfo, type ThinkingMetadata } from '../src/models.js'
 
 function createLoadManager() {
   return {
@@ -50,30 +51,34 @@ function createRequestHistoryManager() {
   } as unknown as RequestHistoryManager
 }
 
-async function startServer(server: http.Server): Promise<string> {
-  server.listen(0)
-  await once(server, 'listening')
-  const { port } = server.address() as { port: number }
-  return `http://127.0.0.1:${port}`
+let upstreamServer: http.Server | undefined
+let routerServer: http.Server | undefined
+
+afterEach(async () => {
+  if (routerServer?.listening) await close(routerServer)
+  if (upstreamServer?.listening) await close(upstreamServer)
+})
+
+async function startInference(upstreamBase: string, model: string, selector: 'selectForChat' | 'selectForResponses', history = createRequestHistoryManager()) {
+  const app = express()
+  app.use(express.json())
+  const router = {
+    analyzeRequest: jest.fn(() => ({ endpointType: selector === 'selectForChat' ? 'chat' : 'responses' })),
+    [selector]: jest.fn(() => [{ nodeHost: upstreamBase, modelName: model }]),
+  } as unknown as RequestRouter
+  createRoutes(app, createDiscoveryManager(upstreamBase, model), createLoadManager(), router, history)
+  routerServer = http.createServer(app)
+  return startServer(routerServer)
 }
 
 describe('native pass-through routes', () => {
-  let upstreamServer: http.Server | undefined
-  let routerServer: http.Server | undefined
-
-  afterEach(async () => {
-    if (routerServer?.listening) await new Promise<void>((r) => routerServer!.close(() => r()))
-    if (upstreamServer?.listening) await new Promise<void>((r) => upstreamServer!.close(() => r()))
-  })
 
   it('passes chat body through to upstream /v1/chat/completions (only model is rewritten)', async () => {
     let upstreamBody: Record<string, unknown> | null = null
 
     upstreamServer = http.createServer(async (req, res) => {
       if (req.method === 'POST' && req.url === '/v1/chat/completions') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        upstreamBody = await readJson(req) as Record<string, unknown>
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -94,28 +99,14 @@ describe('native pass-through routes', () => {
 
     const upstreamBase = await startServer(upstreamServer)
     const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-
-    const requestRouter = {
-      analyzeRequest: jest.fn(() => ({ endpointType: 'chat' })),
-      selectForChat: jest.fn(() => [{ nodeHost: upstreamBase, modelName: routedModel }]),
-    } as any
-    setupChatRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), requestRouter, createRequestHistoryManager())
-
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const routerBase = await startInference(upstreamBase, routedModel, 'selectForChat')
 
     const payload = {
       model: 'auto', stream: false, reasoning_effort: 'high', tool_choice: 'required',
       tools: [{ type: 'function', function: { name: 'lookup_docs', parameters: { type: 'object', properties: {} } } }],
       messages: [{ role: 'user', content: 'Find docs' }],
     }
-    const response = await fetch(`${routerBase}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/v1/chat/completions', payload)
     expect(response.status).toBe(200)
     expect(upstreamBody).toEqual({ ...payload, model: routedModel })
   })
@@ -133,9 +124,7 @@ describe('native pass-through routes', () => {
         return
       }
       if (req.method === 'POST' && req.url === '/v1/chat/completions') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        upstreamBody = await readJson(req) as Record<string, unknown>
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -154,17 +143,7 @@ describe('native pass-through routes', () => {
 
     const upstreamBase = await startServer(upstreamServer)
     const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-
-    const requestRouter = {
-      analyzeRequest: jest.fn(() => ({ endpointType: 'chat' })),
-      selectForChat: jest.fn(() => [{ nodeHost: upstreamBase, modelName: routedModel }]),
-    } as any
-    setupChatRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), requestRouter, createRequestHistoryManager())
-
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const routerBase = await startInference(upstreamBase, routedModel, 'selectForChat')
 
     const payload = {
       model: routedModel,
@@ -179,11 +158,7 @@ describe('native pass-through routes', () => {
         },
       ],
     }
-    const response = await fetch(`${routerBase}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/v1/chat/completions', payload)
     expect(response.status).toBe(200)
     expect(upstreamBody).toMatchObject({
       messages: [{ content: [expect.anything(), {
@@ -209,21 +184,9 @@ describe('native pass-through routes', () => {
     })
     const upstreamBase = await startServer(upstreamServer)
     const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-    const requestRouter = {
-      analyzeRequest: jest.fn(() => ({ endpointType: 'chat' })),
-      selectForChat: jest.fn(() => [{ nodeHost: upstreamBase, modelName: routedModel }]),
-    } as any
     const historyManager = createRequestHistoryManager()
-    setupChatRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), requestRouter, historyManager)
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
-    const response = await fetch(`${routerBase}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'auto', stream: true, messages: [{ role: 'user', content: 'Hi' }] }),
-    })
+    const routerBase = await startInference(upstreamBase, routedModel, 'selectForChat', historyManager)
+    const response = await postJson(routerBase, '/v1/chat/completions', { model: 'auto', stream: true, messages: [{ role: 'user', content: 'Hi' }] })
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toMatch(/x-ndjson|event-stream/)
     const text = await response.text()
@@ -240,9 +203,7 @@ describe('native pass-through routes', () => {
 
     upstreamServer = http.createServer(async (req, res) => {
       if (req.method === 'POST' && req.url === '/v1/responses') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        upstreamBody = await readJson(req) as Record<string, unknown>
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ id: 'resp_test', object: 'response', output_text: 'ok', usage: { output_tokens: 1, input_tokens: 1, total_tokens: 2 } }))
         return
@@ -252,17 +213,7 @@ describe('native pass-through routes', () => {
 
     const upstreamBase = await startServer(upstreamServer)
     const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-
-    const requestRouter = {
-      analyzeRequest: jest.fn(() => ({ endpointType: 'responses' })),
-      selectForResponses: jest.fn(() => [{ nodeHost: upstreamBase, modelName: routedModel }]),
-    } as any
-    setupResponsesRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), requestRouter, createRequestHistoryManager())
-
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const routerBase = await startInference(upstreamBase, routedModel, 'selectForResponses')
 
     const payload = {
       model: 'auto', stream: false,
@@ -270,11 +221,7 @@ describe('native pass-through routes', () => {
       tools: [{ type: 'function', name: 'lookup_docs', parameters: { type: 'object', properties: {} } }],
       input: [{ role: 'user', content: 'Find docs' }],
     }
-    const response = await fetch(`${routerBase}/v1/responses`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/v1/responses', payload)
     expect(response.status).toBe(200)
     expect(upstreamBody).toEqual({ ...payload, model: routedModel })
   })
@@ -283,20 +230,8 @@ describe('native pass-through routes', () => {
     let upstreamCalls = 0
     upstreamServer = http.createServer((_req, res) => { upstreamCalls++; res.writeHead(500); res.end() })
     const upstreamBase = await startServer(upstreamServer)
-    const app: Express = express()
-    app.use(express.json())
-    const requestRouter = {
-      analyzeRequest: jest.fn(() => ({ endpointType: 'responses' })),
-      selectForResponses: jest.fn(() => [{ nodeHost: upstreamBase, modelName: 'qwen3:8b' }]),
-    } as any
-    setupResponsesRoutes(app, createDiscoveryManager(upstreamBase, 'qwen3:8b'), createLoadManager(), requestRouter, createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
-    const response = await fetch(`${routerBase}/v1/responses`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'auto', previous_response_id: 'resp_prev', input: 'hi' }),
-    })
+    const routerBase = await startInference(upstreamBase, 'qwen3:8b', 'selectForResponses')
+    const response = await postJson(routerBase, '/v1/responses', { model: 'auto', previous_response_id: 'resp_prev', input: 'hi' })
     const json = await response.json()
     expect(response.status).toBe(400)
     expect(json.param).toBe('previous_response_id')
@@ -305,22 +240,13 @@ describe('native pass-through routes', () => {
 })
 
 describe('/v1/messages route', () => {
-  let upstreamServer: http.Server | undefined
-  let routerServer: http.Server | undefined
-
-  afterEach(async () => {
-    if (routerServer?.listening) await new Promise<void>((r) => routerServer!.close(() => r()))
-    if (upstreamServer?.listening) await new Promise<void>((r) => upstreamServer!.close(() => r()))
-  })
 
   it('passes messages body through to upstream /v1/messages (only model is rewritten)', async () => {
     let upstreamBody: Record<string, unknown> | null = null
 
     upstreamServer = http.createServer(async (req, res) => {
       if (req.method === 'POST' && req.url === '/v1/messages') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        upstreamBody = await readJson(req) as Record<string, unknown>
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({
           id: 'msg_test', type: 'message', role: 'assistant',
@@ -336,15 +262,7 @@ describe('/v1/messages route', () => {
 
     const upstreamBase = await startServer(upstreamServer)
     const routedModel = 'qwen3-coder:32b'
-    const app: Express = express()
-    app.use(express.json())
-    const requestRouter = {
-      analyzeRequest: jest.fn(() => ({ endpointType: 'chat' })),
-      selectForChat: jest.fn(() => [{ nodeHost: upstreamBase, modelName: routedModel }]),
-    } as any
-    setupMessagesRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), requestRouter, createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const routerBase = await startInference(upstreamBase, routedModel, 'selectForChat')
 
     const payload = {
       model: 'claude-sonnet-4-6', max_tokens: 1024,
@@ -352,11 +270,7 @@ describe('/v1/messages route', () => {
       messages: [{ role: 'user', content: 'Hello' }],
       tools: [{ name: 'get_weather', description: 'Get weather', input_schema: { type: 'object', properties: {}, required: [] } }],
     }
-    const response = await fetch(`${routerBase}/v1/messages`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': 'test', 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/v1/messages', payload, { 'x-api-key': 'test', 'anthropic-version': '2023-06-01' })
     const json = await response.json()
     expect(response.status).toBe(200)
     expect(upstreamBody).toEqual({ ...payload, model: routedModel })
@@ -369,20 +283,8 @@ describe('/v1/messages route', () => {
     upstreamServer = http.createServer((_req, res) => { upstreamCalls++; res.writeHead(500); res.end() })
     const upstreamBase = await startServer(upstreamServer)
     const routedModel = 'qwen3-coder:32b'
-    const app: Express = express()
-    app.use(express.json())
-    const requestRouter = {
-      analyzeRequest: jest.fn(() => ({})),
-      selectForChat: jest.fn(() => [{ nodeHost: upstreamBase, modelName: routedModel }]),
-    } as any
-    setupMessagesRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), requestRouter, createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
-    const response = await fetch(`${routerBase}/v1/messages`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'claude-sonnet', messages: [{ role: 'user', content: 'hi' }] }),
-    })
+    const routerBase = await startInference(upstreamBase, routedModel, 'selectForChat')
+    const response = await postJson(routerBase, '/v1/messages', { model: 'claude-sonnet', messages: [{ role: 'user', content: 'hi' }] })
     expect(response.status).toBe(400)
     expect(upstreamCalls).toBe(0)
   })
@@ -403,20 +305,8 @@ describe('/v1/messages route', () => {
     })
     const upstreamBase = await startServer(upstreamServer)
     const routedModel = 'qwen3-coder:32b'
-    const app: Express = express()
-    app.use(express.json())
-    const requestRouter = {
-      analyzeRequest: jest.fn(() => ({ endpointType: 'chat' })),
-      selectForChat: jest.fn(() => [{ nodeHost: upstreamBase, modelName: routedModel }]),
-    } as any
-    setupMessagesRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), requestRouter, createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
-    const response = await fetch(`${routerBase}/v1/messages`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'Hi' }] }),
-    })
+    const routerBase = await startInference(upstreamBase, routedModel, 'selectForChat')
+    const response = await postJson(routerBase, '/v1/messages', { model: 'claude-sonnet-4-6', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'Hi' }] })
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toMatch(/text\/event-stream/)
     const text = await response.text()
@@ -426,150 +316,64 @@ describe('/v1/messages route', () => {
 })
 
 describe('/api/generate and /api/chat routes', () => {
-  let upstreamServer: http.Server | undefined
-  let routerServer: http.Server | undefined
-
-  afterEach(async () => {
-    if (routerServer?.listening) await new Promise<void>((r) => routerServer!.close(() => r()))
-    if (upstreamServer?.listening) await new Promise<void>((r) => upstreamServer!.close(() => r()))
-  }, 30000)
-
-  function buildRequestRouter(upstreamBase: string, routedModel: string) {
-    return {
-      analyzeRequest: jest.fn(() => ({ endpointType: 'chat' })),
-      selectForChat: jest.fn(() => [{ nodeHost: upstreamBase, modelName: routedModel }]),
-    } as any
-  }
 
   const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=='
 
+  const routedModel = 'qwen3:8b'
+
+  async function startNative(endpoint: '/api/generate' | '/api/chat') {
+    const received = jest.fn()
+    const upstream = express()
+    upstream.use(express.json())
+    upstream.post(endpoint, (req, res) => {
+      received(req.body)
+      const content = endpoint === '/api/chat' ? { message: { role: 'assistant', content: 'ok' } } : { response: 'ok' }
+      res.json({ model: req.body.model, ...content, done: true })
+    })
+    upstreamServer = await listen(upstream)
+    const routerBase = await startInference(serverUrl(upstreamServer), routedModel, 'selectForChat')
+    return { routerBase, received }
+  }
+
   it('passes generate body through to upstream /api/generate (only model is rewritten)', async () => {
-    let upstreamBody: Record<string, unknown> | null = null
-    upstreamServer = http.createServer(async (req, res) => {
-      if (req.method === 'POST' && req.url === '/api/generate') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ model: upstreamBody!.model, response: 'ok', done: true }))
-        return
-      }
-      res.writeHead(404); res.end()
-    })
-    const upstreamBase = await startServer(upstreamServer)
-    const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-    setupOllamaInferenceRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), buildRequestRouter(upstreamBase, routedModel), createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const { routerBase, received } = await startNative('/api/generate')
     const payload = { model: 'auto', prompt: 'Why is the sky blue?', stream: false }
-    const response = await fetch(`${routerBase}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/api/generate', payload)
     expect(response.status).toBe(200)
-    expect(upstreamBody).toEqual({ ...payload, model: routedModel })
+    expect(received).toHaveBeenLastCalledWith({ ...payload, model: routedModel })
   }, 30000)
 
   it('passes chat body through to upstream /api/chat (only model is rewritten)', async () => {
-    let upstreamBody: Record<string, unknown> | null = null
-    upstreamServer = http.createServer(async (req, res) => {
-      if (req.method === 'POST' && req.url === '/api/chat') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ model: upstreamBody!.model, message: { role: 'assistant', content: 'ok' }, done: true }))
-        return
-      }
-      res.writeHead(404); res.end()
-    })
-    const upstreamBase = await startServer(upstreamServer)
-    const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-    setupOllamaInferenceRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), buildRequestRouter(upstreamBase, routedModel), createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const { routerBase, received } = await startNative('/api/chat')
     const payload = { model: 'auto', messages: [{ role: 'user', content: 'Hi' }], stream: false }
-    const response = await fetch(`${routerBase}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/api/chat', payload)
     expect(response.status).toBe(200)
-    expect(upstreamBody).toEqual({ ...payload, model: routedModel })
+    expect(received).toHaveBeenLastCalledWith({ ...payload, model: routedModel })
   }, 30000)
 
   it('passes native per-message base64 images through untouched', async () => {
-    let upstreamBody: Record<string, unknown> | null = null
-    upstreamServer = http.createServer(async (req, res) => {
-      if (req.method === 'POST' && req.url === '/api/chat') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ model: upstreamBody!.model, message: { role: 'assistant', content: 'ok' }, done: true }))
-        return
-      }
-      res.writeHead(404); res.end()
-    })
-    const upstreamBase = await startServer(upstreamServer)
-    const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-    setupOllamaInferenceRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), buildRequestRouter(upstreamBase, routedModel), createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const { routerBase, received } = await startNative('/api/chat')
     const payload = {
       model: routedModel,
       stream: false,
       messages: [{ role: 'user', content: 'what is in this image?', images: [TINY_PNG_BASE64] }],
     }
-    const response = await fetch(`${routerBase}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/api/chat', payload)
     expect(response.status).toBe(200)
-    expect(upstreamBody).toEqual(payload)
+    expect(received).toHaveBeenLastCalledWith(payload)
   }, 30000)
 
   it('merges top-level images on native /api/chat into the user message', async () => {
-    let upstreamBody: Record<string, unknown> | null = null
-    upstreamServer = http.createServer(async (req, res) => {
-      if (req.method === 'POST' && req.url === '/api/chat') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ model: upstreamBody!.model, message: { role: 'assistant', content: 'ok' }, done: true }))
-        return
-      }
-      res.writeHead(404); res.end()
-    })
-    const upstreamBase = await startServer(upstreamServer)
-    const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-    setupOllamaInferenceRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), buildRequestRouter(upstreamBase, routedModel), createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const { routerBase, received } = await startNative('/api/chat')
     const payload = {
       model: 'auto',
       stream: false,
       messages: [{ role: 'user', content: 'what is in this image?' }],
       images: [TINY_PNG_BASE64],
     }
-    const response = await fetch(`${routerBase}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/api/chat', payload)
     expect(response.status).toBe(200)
-    expect(upstreamBody).toEqual({
+    expect(received).toHaveBeenLastCalledWith({
       model: routedModel,
       stream: false,
       messages: [{ role: 'user', content: 'what is in this image?', images: [TINY_PNG_BASE64] }],
@@ -577,67 +381,23 @@ describe('/api/generate and /api/chat routes', () => {
   }, 30000)
 
   it('passes /api/generate top-level images through untouched', async () => {
-    let upstreamBody: Record<string, unknown> | null = null
-    upstreamServer = http.createServer(async (req, res) => {
-      if (req.method === 'POST' && req.url === '/api/generate') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ model: upstreamBody!.model, response: 'ok', done: true }))
-        return
-      }
-      res.writeHead(404); res.end()
-    })
-    const upstreamBase = await startServer(upstreamServer)
-    const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-    setupOllamaInferenceRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), buildRequestRouter(upstreamBase, routedModel), createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const { routerBase, received } = await startNative('/api/generate')
     const payload = { model: routedModel, prompt: 'what is in this picture?', images: [TINY_PNG_BASE64], stream: false }
-    const response = await fetch(`${routerBase}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/api/generate', payload)
     expect(response.status).toBe(200)
-    expect(upstreamBody).toEqual(payload)
+    expect(received).toHaveBeenLastCalledWith(payload)
   }, 30000)
 
   it('strips data: prefixes in native image arrays to raw base64', async () => {
-    let upstreamBody: Record<string, unknown> | null = null
-    upstreamServer = http.createServer(async (req, res) => {
-      if (req.method === 'POST' && req.url === '/api/chat') {
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        upstreamBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ model: upstreamBody!.model, message: { role: 'assistant', content: 'ok' }, done: true }))
-        return
-      }
-      res.writeHead(404); res.end()
-    })
-    const upstreamBase = await startServer(upstreamServer)
-    const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-    setupOllamaInferenceRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), buildRequestRouter(upstreamBase, routedModel), createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
+    const { routerBase, received } = await startNative('/api/chat')
     const payload = {
       model: routedModel,
       stream: false,
       messages: [{ role: 'user', content: 'describe', images: [`data:image/png;base64,${TINY_PNG_BASE64}`] }],
     }
-    const response = await fetch(`${routerBase}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const response = await postJson(routerBase, '/api/chat', payload)
     expect(response.status).toBe(200)
-    expect(upstreamBody).toEqual({
+    expect(received).toHaveBeenLastCalledWith({
       ...payload,
       messages: [{ role: 'user', content: 'describe', images: [TINY_PNG_BASE64] }],
     })
@@ -659,17 +419,8 @@ describe('/api/generate and /api/chat routes', () => {
       res.writeHead(404); res.end()
     })
     const upstreamBase = await startServer(upstreamServer)
-    const routedModel = 'qwen3:8b'
-    const app: Express = express()
-    app.use(express.json())
-    setupOllamaInferenceRoutes(app, createDiscoveryManager(upstreamBase, routedModel), createLoadManager(), buildRequestRouter(upstreamBase, routedModel), createRequestHistoryManager())
-    routerServer = http.createServer(app)
-    const routerBase = await startServer(routerServer)
-    const response = await fetch(`${routerBase}/api/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'auto', prompt: 'Why is the sky blue?' }),
-    })
+    const routerBase = await startInference(upstreamBase, routedModel, 'selectForChat')
+    const response = await postJson(routerBase, '/api/generate', { model: 'auto', prompt: 'Why is the sky blue?' })
     expect(response.status).toBe(200)
     const text = await response.text()
     const lines = text.trim().split('\n').filter(Boolean)
@@ -677,4 +428,334 @@ describe('/api/generate and /api/chat routes', () => {
     const last = JSON.parse(lines[lines.length - 1])
     expect(last.done).toBe(true)
   }, 30000)
+})
+
+function discoveryForShow(
+  reachable: boolean,
+  decisionModel = false,
+  cloudConfigured = false,
+  thinking?: ThinkingMetadata,
+) {
+  const profile = new ModelProfile({
+    capabilities: new Set(['completion', 'tools', 'vision']),
+    contextLength: 131_072,
+    parameters: 8,
+    architecture: 'gemma3',
+    supportsTools: true,
+    supportsVision: true,
+    thinking,
+  })
+  const modelInfo = new ModelInfo('gemma3:4b', 'gemma3', 5_000_000_000, profile)
+  const models = new Map([['gemma3:4b', modelInfo]])
+  if (decisionModel) {
+    models.set(
+      'decision-base:2b',
+      new ModelInfo(
+        'decision-base:2b',
+        'test',
+        1e9,
+        new ModelProfile({
+          capabilities: new Set(['decision']),
+          supportsDecision: true,
+          parameters: 2,
+          contextLength: 8192,
+        }),
+      ),
+    )
+  }
+  const node = {
+    host: 'http://127.0.0.1:1234',
+    reachable,
+    lastSeen: Date.now(),
+    failures: 0,
+    lastFailure: 0,
+    activeRequests: 0,
+    models,
+    cloud: false,
+    mac: null,
+  } as unknown as NodeInfo
+  return {
+    getNodes: () => new Map([['http://127.0.0.1:1234', node]]),
+    getCloudInfo: () => ({
+      configured: cloudConfigured,
+      cloudUrl: cloudConfigured ? 'https://ollama.com' : '',
+      cloudApiKey: cloudConfigured ? 'test-key' : '',
+      models: [],
+    }),
+  } as unknown as DiscoveryManager
+}
+
+describe('Ollama model discovery endpoints (/api/tags, /api/show)', () => {
+  let baseUrl: string
+  let server: http.Server
+
+  afterEach(async () => {
+    if (server?.listening) await close(server)
+  })
+
+  async function start(
+    reachable: boolean,
+    decisionModel = false,
+    cloudConfigured = false,
+    thinking?: ThinkingMetadata,
+  ) {
+    const app: Express = express()
+    app.use(express.json())
+    setupOllamaRoutes(
+      app,
+      discoveryForShow(reachable, decisionModel, cloudConfigured, thinking),
+    )
+    server = await listen(app)
+    baseUrl = serverUrl(server)
+  }
+
+  it('resolves the model from the OpenAI-style `model` field', async () => {
+    await start(true)
+    const response = await postJson(baseUrl, '/api/show', { model: 'gemma3:4b' })
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as {
+      capabilities?: string[]
+      model_info?: Record<string, unknown>
+    }
+    expect(json.capabilities).toContain('completion')
+    expect(json.model_info?.['gemma3.context_length']).toBe(131_072)
+  })
+
+  it('resolves a tagless name to the installed model via POST /api/show', async () => {
+    await start(true)
+    const response = await postJson(baseUrl, '/api/show', { model: 'gemma3' })
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as {
+      capabilities?: string[]
+      model_info?: Record<string, unknown>
+    }
+    expect(json.capabilities).toContain('completion')
+    expect(json.model_info?.['gemma3.context_length']).toBe(131_072)
+  })
+
+  it('includes named thinking levels verbatim in /api/show', async () => {
+    const thinking = { values: ['low', 'medium', 'high'], default: 'medium' }
+    await start(true, false, false, thinking)
+    const response = await postJson(baseUrl, '/api/show', { model: 'gemma3:4b' })
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as { thinking?: unknown }
+    expect(json.thinking).toEqual(thinking)
+  })
+
+  it('includes boolean thinking values verbatim in /api/show', async () => {
+    const thinking = { values: [true, false], default: false }
+    await start(true, false, false, thinking)
+    const response = await postJson(baseUrl, '/api/show', { model: 'gemma3:4b' })
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as { thinking?: unknown }
+    expect(json.thinking).toEqual(thinking)
+  })
+
+  it('omits thinking from /api/show when not discovered', async () => {
+    await start(true)
+    const response = await postJson(baseUrl, '/api/show', { model: 'gemma3:4b' })
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as Record<string, unknown>
+    expect(json).not.toHaveProperty('thinking')
+  })
+
+  it('still resolves the legacy `name` field', async () => {
+    await start(true)
+    const response = await postJson(baseUrl, '/api/show', { name: 'gemma3:4b' })
+    expect(response.status).toBe(200)
+  })
+
+  it('returns 400 when no model identifier is present', async () => {
+    await start(true)
+    const response = await postJson(baseUrl, '/api/show', {})
+    expect(response.status).toBe(400)
+  })
+
+  it('lists models of offline (sleeping) nodes via GET /api/tags', async () => {
+    await start(false)
+    const response = await fetch(`${baseUrl}/api/tags`)
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as { models?: Array<{ name: string }> }
+    expect(json.models).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: 'gemma3:4b' })]),
+    )
+  })
+
+  it('lists decision models via GET /api/tags', async () => {
+    await start(true, true)
+    const response = await fetch(`${baseUrl}/api/tags`)
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as { models?: Array<{ name: string }> }
+    expect(json.models).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: 'gemma3:4b' })]),
+    )
+    expect(json.models?.some((m) => m.name === 'decision-base:2b')).toBe(true)
+  })
+
+  it('still resolves decision models via POST /api/show', async () => {
+    await start(true, true)
+    const response = await postJson(baseUrl, '/api/show', { model: 'decision-base:2b' })
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as { capabilities?: string[] }
+    expect(json.capabilities).toContain('decision')
+  })
+
+  it('resolves a model hosted on an offline (sleeping) node via POST /api/show', async () => {
+    await start(false)
+    const response = await postJson(baseUrl, '/api/show', { model: 'gemma3:4b' })
+    expect(response.status).toBe(200)
+    const json = (await response.json()) as {
+      capabilities?: string[]
+      model_info?: Record<string, unknown>
+    }
+    expect(json.capabilities).toContain('completion')
+    expect(json.model_info?.['gemma3.context_length']).toBe(131_072)
+  })
+
+  it('lists capabilities per model in GET /api/tags details', async () => {
+    await start(true, true)
+    const response = await fetch(`${baseUrl}/api/tags`)
+    const json = (await response.json()) as {
+      models?: Array<{ name: string; details: { capabilities?: string[] } }>
+    }
+    const byName = new Map(json.models?.map((m) => [m.name, m]))
+    expect(byName.get('gemma3:4b')?.details.capabilities).toEqual([
+      'completion',
+      'tools',
+      'vision',
+    ])
+    expect(byName.get('decision-base:2b')?.details.capabilities).toEqual([
+      'decision',
+    ])
+  })
+
+  it('lists decision capability only for decision models in GET /api/tags', async () => {
+    await start(true, true)
+    const response = await fetch(`${baseUrl}/api/tags`)
+    const json = (await response.json()) as {
+      models?: Array<{ name: string; details: { capabilities?: string[] } }>
+    }
+    const caps = (name: string) =>
+      json.models?.find((m) => m.name === name)?.details.capabilities
+    expect(caps('decision-base:2b')).toContain('decision')
+    expect(caps('gemma3:4b')).not.toContain('decision')
+  })
+
+  it('hides auto-local from GET /api/tags when cloud is not configured', async () => {
+    await start(true)
+    const response = await fetch(`${baseUrl}/api/tags`)
+    const json = (await response.json()) as {
+      models?: Array<{ name: string }>
+    }
+    expect(json.models?.some((m) => m.name === 'auto-local')).toBe(false)
+    expect(json.models?.some((m) => m.name === 'auto')).toBe(true)
+  })
+
+  it('exposes auto-local in GET /api/tags when cloud is configured', async () => {
+    await start(true, false, true)
+    const response = await fetch(`${baseUrl}/api/tags`)
+    const json = (await response.json()) as {
+      models?: Array<{ name: string }>
+    }
+    expect(json.models?.some((m) => m.name === 'auto-local')).toBe(true)
+  })
+
+  it('lists fixed virtual alias capabilities in GET /api/tags', async () => {
+    await start(true)
+    const response = await fetch(`${baseUrl}/api/tags`)
+    const json = (await response.json()) as {
+      models?: Array<{ name: string; details: { capabilities?: string[] } }>
+    }
+    const caps = (name: string) =>
+      json.models?.find((m) => m.name === name)?.details.capabilities
+    expect(caps('auto-think')).toContain('thinking')
+    expect(caps('auto')).not.toContain('thinking')
+    expect(caps('auto')).toEqual(['completion', 'tools'])
+  })
+
+  it('reports the same virtual alias capabilities in POST /api/show', async () => {
+    await start(true)
+    const show = async (model: string) => {
+      const response = await postJson(baseUrl, '/api/show', { model })
+      return ((await response.json()) as { capabilities?: string[] }).capabilities
+    }
+    expect(await show('auto-think')).toEqual(['completion', 'tools', 'thinking'])
+    expect(await show('auto')).toEqual(['completion', 'tools'])
+  })
+})
+
+describe('isJsonOnlyEndpoint()', () => {
+  it.each([
+    ['POST', '/api/chat'], ['POST', '/api/generate'], ['POST', '/api/embed'],
+    ['POST', '/api/embeddings'], ['POST', '/api/pull'], ['POST', '/api/push'],
+    ['POST', '/api/create'], ['POST', '/api/copy'], ['DELETE', '/api/delete'],
+    ['POST', '/api/show'], ['POST', '/v1/chat/completions'], ['POST', '/v1/embeddings'],
+  ])('returns true for %s %s', (method, path) => {
+    expect(isJsonOnlyEndpoint(path, method)).toBe(true)
+  })
+
+  it('returns false for /api/blobs/:digest (binary upload)', () => {
+    expect(isJsonOnlyEndpoint('/api/blobs/sha256:abc123', 'POST')).toBe(false)
+  })
+
+  it('returns false for GET /api/tags (no body)', () => {
+    expect(isJsonOnlyEndpoint('/api/tags', 'GET')).toBe(false)
+  })
+
+  it('returns false for unrelated paths', () => {
+    expect(isJsonOnlyEndpoint('/dashboard', 'POST')).toBe(false)
+    expect(isJsonOnlyEndpoint('/health', 'GET')).toBe(false)
+  })
+})
+
+function echoJson(contentType: string) {
+  let server: http.Server
+  beforeAll(async () => {
+    const app = express()
+    app.use(normalizeJsonContentType, express.json({ limit: '1mb' }))
+    app.use((req, res) => res.json({ body: req.body, contentType: req.headers['content-type'] }))
+    server = await listen(app)
+  })
+  afterAll(() => close(server))
+
+  return async (path: string, method = 'POST') => {
+    const body = method === 'DELETE' ? { model: 'gemma4:12b' } :
+      { model: 'gemma4:12b', messages: [{ role: 'user', content: 'hi' }] }
+    const response = await fetch(serverUrl(server) + path, {
+      method, headers: { 'Content-Type': contentType }, body: JSON.stringify(body),
+    })
+    return await response.json() as { body: Record<string, unknown>; contentType: string }
+  }
+}
+
+describe.each([
+  ['Content-Type normalization — x-www-form-urlencoded (curl -d default)', 'application/x-www-form-urlencoded'],
+  ['Content-Type normalization — text/plain (Node fetch default for string body)', 'text/plain'],
+])('%s', (_title, type) => {
+  const request = echoJson(type)
+  it.each(['/api/chat', '/api/generate', '/v1/chat/completions'])('parses JSON body on %s', async path => {
+    expect((await request(path)).body).toMatchObject({ model: 'gemma4:12b' })
+  })
+
+  if (type === 'application/x-www-form-urlencoded') {
+    it('parses JSON body on DELETE /api/delete', async () => {
+      expect((await request('/api/delete', 'DELETE')).body).toMatchObject({ model: 'gemma4:12b' })
+    })
+  }
+})
+
+describe('Content-Type normalization — explicit application/json passes through', () => {
+  const request = echoJson('application/json')
+  it('parses JSON body on /api/chat', async () => {
+    const result = await request('/api/chat')
+    expect(result.body).toMatchObject({ model: 'gemma4:12b' })
+    expect(result.contentType).toMatch(/application\/json/)
+  })
+})
+
+describe('Excluded endpoints — normalization does NOT apply', () => {
+  const request = echoJson('application/x-www-form-urlencoded')
+  it('does NOT rewrite Content-Type for /api/blobs/* (binary upload)', async () => {
+    expect((await request('/api/blobs/sha256:abc123')).body.model).toBeUndefined()
+  })
 })

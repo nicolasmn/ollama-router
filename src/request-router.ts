@@ -3,10 +3,8 @@ import { RequestAnalyzer, bodyHasImages } from './request-analyzer.js'
 import type { AnalysisResult } from './request-analyzer.js'
 import { createLogger } from './logger.js'
 import type { DiscoveryManager } from './discovery-manager.js'
-import type { LoadManager } from './load-manager.js'
+import { disabledModelsStore, forceModelStore, type LoadManager } from './routing-state.js'
 import { ModelInfo, NodeInfo, resolveModelName } from './models.js'
-import { forceModelStore } from './force-model-store.js'
-import { disabledModelsStore } from './disabled-models-store.js'
 import { ROUTER_FALLBACK_TO_AUTO } from './config.js'
 import { cloudUsageStore } from './cloud-usage.js'
 import {
@@ -268,7 +266,20 @@ export class RequestRouter {
     return this._waitForWol(model, analysis, reqBody, signal, options)
   }
 
-  async selectForChat(
+  selectForChat(body: Record<string, unknown>, signal?: AbortSignal, options?: SelectionOptions, analysis?: AnalysisResult) {
+    return this.selectCached('chat', body, signal, options, analysis)
+  }
+
+  selectForEmbeddings(body: Record<string, unknown>, signal?: AbortSignal, _options?: SelectionOptions, analysis?: AnalysisResult) {
+    return this.selectCached('embeddings', body, signal, undefined, analysis)
+  }
+
+  selectForResponses(body: Record<string, unknown>, signal?: AbortSignal, _options?: SelectionOptions, analysis?: AnalysisResult) {
+    return this.selectCached('responses', body, signal, undefined, analysis)
+  }
+
+  private async selectCached(
+    task: 'chat' | 'responses' | 'embeddings',
     reqBody: Record<string, unknown>,
     signal?: AbortSignal,
     options?: SelectionOptions,
@@ -297,15 +308,15 @@ export class RequestRouter {
 
     await this._performOnRequestScan()
     if (signal?.aborted) return null
-    const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, 'chat')
+    const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, task)
     const model = this._resolveRequestModel(reqBody) || 'auto'
-    logger.debug({ model, originalModel, forced: !!forcedModel, ...finalAnalysis }, 'Chat routing analysis')
+    logger.debug({ model, originalModel, forced: !!forcedModel, ...finalAnalysis }, 'Routing analysis')
 
     let result: RoutingCandidate[] | null
     try {
       result = await this._selectWithWolFallback(model, finalAnalysis, reqBody, signal, options)
     } catch (err: unknown) {
-      if (forcedModel && (err as { code?: string })?.code === 'MODEL_NOT_FOUND') return null
+      if (task === 'chat' && forcedModel && (err as { code?: string })?.code === 'MODEL_NOT_FOUND') return null
       throw err
     }
     if (forcedModel) this._tagForced(result)
@@ -367,84 +378,6 @@ export class RequestRouter {
       }) as RouterError
     }
     if (forcedModel) this._tagForced(result)
-    return result
-  }
-
-  async selectForEmbeddings(
-    reqBody: Record<string, unknown>,
-    signal?: AbortSignal,
-    options?: SelectionOptions,
-    /** Pre-computed analysis from the caller — skips a second full analysis pass. */
-    analysis?: AnalysisResult,
-  ): Promise<RoutingCandidate[] | null> {
-    if (signal?.aborted) return null
-    const originalModel = (reqBody.model as string) || 'auto'
-    const forcedModel = this._applyOverride(reqBody)
-
-    const peeked = forcedModel ? null : this.peekCachedRouting(reqBody)
-    if (peeked) {
-      logger.debug({ model: peeked[0]?.modelName, node: peeked[0]?.nodeHost }, 'Conversation cache hit — reusing routing decision')
-      return peeked
-    }
-
-    const signalHit = forcedModel ? null : this.peekSignalCache(reqBody)
-    if (signalHit) {
-      logger.debug({ model: signalHit[0]?.modelName, node: signalHit[0]?.nodeHost }, 'Signal cache hit — reusing routing decision')
-      return signalHit
-    }
-
-    await this._performOnRequestScan()
-    if (signal?.aborted) return null
-    const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, 'embeddings')
-    const model = this._resolveRequestModel(reqBody) || 'auto'
-    logger.debug({ model, originalModel, forced: !!forcedModel }, 'Embeddings routing analysis')
-
-    const result = await this._selectWithWolFallback(model, finalAnalysis, reqBody, signal)
-    if (forcedModel) this._tagForced(result)
-    if (result && result.length > 0 && !forcedModel) {
-      this._routingCacheSet(this._cheapRoutingCacheKey(reqBody)!, result)
-      const convKey = this._conversationCacheKey(reqBody)
-      if (convKey) this._conversationCacheSet(convKey, result)
-    }
-    return result
-  }
-
-  async selectForResponses(
-    reqBody: Record<string, unknown>,
-    signal?: AbortSignal,
-    options?: SelectionOptions,
-    /** Pre-computed analysis from the caller — skips a second full analysis pass. */
-    analysis?: AnalysisResult,
-  ): Promise<RoutingCandidate[] | null> {
-    if (signal?.aborted) return null
-    const originalModel = (reqBody.model as string) || 'auto'
-    const forcedModel = this._applyOverride(reqBody)
-
-    const peeked = forcedModel ? null : this.peekCachedRouting(reqBody)
-    if (peeked) {
-      logger.debug({ model: peeked[0]?.modelName, node: peeked[0]?.nodeHost }, 'Conversation cache hit — reusing routing decision')
-      return peeked
-    }
-
-    const signalHit = forcedModel ? null : this.peekSignalCache(reqBody)
-    if (signalHit) {
-      logger.debug({ model: signalHit[0]?.modelName, node: signalHit[0]?.nodeHost }, 'Signal cache hit — reusing routing decision')
-      return signalHit
-    }
-
-    await this._performOnRequestScan()
-    if (signal?.aborted) return null
-    const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, 'responses')
-    const model = this._resolveRequestModel(reqBody) || 'auto'
-    logger.debug({ model, originalModel, forced: !!forcedModel, ...finalAnalysis }, 'Responses routing analysis')
-
-    const result = await this._selectWithWolFallback(model, finalAnalysis, reqBody, signal)
-    if (forcedModel) this._tagForced(result)
-    if (result && result.length > 0 && !forcedModel) {
-      this._routingCacheSet(this._cheapRoutingCacheKey(reqBody)!, result)
-      const convKey = this._conversationCacheKey(reqBody)
-      if (convKey) this._conversationCacheSet(convKey, result)
-    }
     return result
   }
 

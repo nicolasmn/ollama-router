@@ -1,0 +1,172 @@
+import type { Application } from 'express'
+import { createLogger } from '../logger.js'
+import type { RouteDeps } from '../app.js'
+import {
+  handleSelectionError,
+  handleStreamingRequest,
+  isAbortError,
+  makeRequestId,
+  readJsonBody,
+  selectCandidatesOrHandleError,
+  tryCandidatesWithRetry,
+  type RouterError,
+} from './request-helpers.js'
+
+interface InferenceRoute {
+  endpoint: string
+  task: 'chat' | 'messages' | 'responses' | 'embeddings' | 'generate' | 'systemone'
+  select: 'selectForChat' | 'selectForResponses' | 'selectForEmbeddings' | 'selectForSystemone'
+  stream?: 'sse' | 'upstream' | 'ndjson'
+  tokens: (result: unknown) => number
+  content?: (result: unknown) => unknown
+  successLog: string
+}
+
+function usage(field: string) {
+  return (result: unknown) => (result as { usage?: Record<string, number> }).usage?.[field] ?? 0
+}
+
+const evalCount = (result: unknown) => (result as { eval_count?: number }).eval_count ?? 0
+
+const routes: InferenceRoute[] = [
+  {
+    endpoint: '/v1/chat/completions', task: 'chat', select: 'selectForChat', stream: 'sse',
+    tokens: usage('completion_tokens'), content: r => (r as { choices?: unknown[] })?.choices?.[0],
+    successLog: 'Chat completion successful',
+  },
+  {
+    endpoint: '/v1/responses', task: 'responses', select: 'selectForResponses', stream: 'sse',
+    tokens: usage('output_tokens'), successLog: 'Responses request successful',
+  },
+  {
+    endpoint: '/v1/messages', task: 'messages', select: 'selectForChat', stream: 'upstream',
+    tokens: usage('output_tokens'), successLog: 'Messages request successful',
+  },
+  {
+    endpoint: '/v1/embeddings', task: 'embeddings', select: 'selectForEmbeddings',
+    tokens: usage('prompt_tokens'), successLog: 'Embeddings successful',
+  },
+  {
+    endpoint: '/v1/systemone', task: 'systemone', select: 'selectForSystemone',
+    tokens: r => {
+      const count = (r as { usage?: { output_tokens?: unknown } })?.usage?.output_tokens
+      return typeof count === 'number' ? count : 0
+    },
+    content: r => {
+      const answers = (r as { answers?: unknown })?.answers
+      return answers ? '```json\n' + JSON.stringify(answers, null, 2) + '\n```' : null
+    },
+    successLog: 'Systemone request successful',
+  },
+  {
+    endpoint: '/api/generate', task: 'generate', select: 'selectForChat', stream: 'ndjson',
+    tokens: evalCount, content: r => ({ content: (r as { response?: unknown }).response }),
+    successLog: '/api/generate request successful',
+  },
+  {
+    endpoint: '/api/chat', task: 'chat', select: 'selectForChat', stream: 'ndjson',
+    tokens: evalCount, content: r => r, successLog: '/api/chat request successful',
+  },
+]
+
+function invalidRequest(task: InferenceRoute['task'], body: Record<string, unknown>) {
+  if (task === 'messages' && !body.max_tokens) {
+    return { error: 'max_tokens is required', type: 'invalid_request_error', param: 'max_tokens' }
+  }
+  if (task === 'responses' && body.previous_response_id) {
+    return {
+      error: 'previous_response_id is not supported by this router. Start a new stateless request.',
+      param: 'previous_response_id',
+    }
+  }
+}
+
+export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
+  const { requestRouter, requestHistoryManager: history } = deps
+  for (const route of routes) {
+    const { task, endpoint } = route
+    const native = route.stream === 'ndjson'
+    const label = task[0].toUpperCase() + task.slice(1)
+    const logger = createLogger(native ? 'ollama' : task)
+    const selectionErrorMessage = native ? `${endpoint} model selection failed` : `${label} model selection error`
+
+    app.post(endpoint, async (req, res, next) => {
+      const requestId = makeRequestId()
+      const controller = new AbortController()
+      const { signal } = controller
+      const onClose = () => controller.abort()
+      res.once('close', onClose)
+
+      try {
+        if (native) logger.info({ requestId, endpoint }, 'Incoming Ollama native request')
+        const { body: reqBody, raw } = await readJsonBody(req)
+        const invalid = invalidRequest(task, reqBody)
+        if (invalid) {
+          res.status(400).json(invalid)
+          return
+        }
+
+        // Native routes do their own analysis in the selector. Decision requests
+        // must always validate the model's capability and criteria limit.
+        const cached = native || task === 'systemone' ? null :
+          requestRouter.peekCachedRouting?.(reqBody) ?? requestRouter.peekSignalCache?.(reqBody)
+        const endpointType = task === 'messages' ? 'chat' : task
+        const analysis = native || cached ? undefined : requestRouter.analyzeRequest(reqBody, endpointType)
+        history.startRequest({ requestId, endpointType, reqBody, analysis: analysis ?? {}, skipCapture: !!cached })
+        history.registerAbortController(requestId, controller)
+
+        const candidates = cached ?? await selectCandidatesOrHandleError({
+          requestId, reqBody, taskType: task, res, requestHistoryManager: history, logger, selectionErrorMessage,
+          selectFn: body => requestRouter[route.select](body, signal, undefined, analysis),
+        })
+        if (!candidates) return
+        history.recordSelection(requestId, candidates)
+
+        const context = { ...deps, requestId, reqBody, endpoint, res, rawBody: raw }
+        if (route.stream && (native ? reqBody.stream !== false : reqBody.stream)) {
+          await handleStreamingRequest({
+            ...context, candidate: candidates[0],
+            // Native streams follow the downstream socket's lifetime.
+            signal: native ? undefined : signal, forwardContentType: route.stream !== 'sse',
+            sseTerminator: route.stream === 'sse',
+          })
+          return
+        }
+
+        const handled = await tryCandidatesWithRetry({
+          ...context, candidates, signal, tokensFromResult: route.tokens, responseContentFrom: route.content,
+          successLog: route.successLog,
+          failureLog: native ? `${endpoint} model failed, trying next` : `${label} failed, trying next`,
+        })
+        if (handled) return
+        if (native) {
+          if (signal.aborted) {
+            finishAborted(history, requestId)
+            return
+          }
+          history.finishRequest(requestId, { status: 'failed', responseStatus: 503, error: 'All models failed' })
+          logger.error({ requestId }, `All ${endpoint} models failed`)
+        }
+        if (!res.headersSent) res.status(503).json({ error: native ? 'All models failed' : 'All upstream nodes failed' })
+      } catch (error) {
+        if (!native) return next(error)
+        const err = error as RouterError
+        if (isAbortError(err) || signal.aborted) finishAborted(history, requestId)
+        else if (handleSelectionError(err, res, requestId, selectionErrorMessage, logger)) {
+          history.finishRequest(requestId, { status: 'rejected', responseStatus: res.statusCode || 404, error: err.message })
+        } else {
+          history.finishRequest(requestId, { status: 'failed', responseStatus: res.headersSent ? res.statusCode : 500, error: err.message })
+          logger.error({ requestId, err: err.message }, `${endpoint} request error`)
+          if (!res.headersSent) res.status(500).json({ error: 'Internal server error' })
+        }
+      } finally {
+        res.off('close', onClose)
+        history.unregisterAbortController(requestId)
+      }
+    })
+  }
+}
+
+function finishAborted(history: RouteDeps['requestHistoryManager'], requestId: string): void {
+  history.finishRequest(requestId, { status: 'aborted', responseStatus: 0, error: 'Request aborted' })
+}

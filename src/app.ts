@@ -1,24 +1,27 @@
 // app.ts - Application factory
 import http from 'node:http'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import express from 'express'
 import { createLogger } from './logger.js'
 import { DiscoveryManager } from './discovery-manager.js'
-import { LoadManager } from './load-manager.js'
+import { disabledModelsStore, LoadManager } from './routing-state.js'
 import { RequestHistoryManager } from './request-history.js'
 import { RequestRouter } from './request-router.js'
-import { WsManager } from './ws-manager.js'
-import { createRoutes } from './routes/index.js'
+import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { setupInferenceRoutes } from './routes/inference.js'
+import { createAdminRouter, healthHandler, WsManager } from './routes/admin.js'
+import { setupOllamaRoutes } from './routes/ollama.js'
+import { setupAudioRoutes } from './routes/audio.js'
 import {
   OLLAMA_CLOUD_URL,
   OLLAMA_CLOUD_API_KEY,
   DISABLED_MODELS_FILE,
   OLLAMA_NODE_MEMORY_GB,
 } from './config.js'
-import { disabledModelsStore } from './disabled-models-store.js'
 import { cloudUsageStore } from './cloud-usage.js'
 
+const DASHBOARD_HTML = readFileSync(join(import.meta.dirname, 'dashboard', 'index.html'), 'utf8')
 const logger = createLogger('app')
 
 export interface AppConfig {
@@ -51,21 +54,20 @@ export interface AppResult {
 export const JSON_ONLY_PREFIXES = ['/api/', '/v1/']
 
 export function isJsonOnlyEndpoint(path: string, method: string): boolean {
-  if (path.startsWith('/api/blobs/')) return false
-  // /v1/audio/transcriptions and /v1/audio/translations take multipart/form-data
-  if (path.startsWith('/v1/audio/')) return false
-
-  if (JSON_ONLY_PREFIXES.some((prefix) => path.startsWith(prefix))) {
-    if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
-      return true
-    }
-  }
-
-  return false
+  // Blob uploads are binary and the audio endpoints can take multipart bodies.
+  if (path.startsWith('/api/blobs/') || path.startsWith('/v1/audio/')) return false
+  return JSON_ONLY_PREFIXES.some(prefix => path.startsWith(prefix)) &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)
 }
 
-function isJsonContentType(ct: string): boolean {
-  return ct.startsWith('application/json') || ct.startsWith('application/ld+json')
+export const normalizeJsonContentType: express.RequestHandler = (req, _res, next) => {
+  if (isJsonOnlyEndpoint(req.path, req.method)) {
+    const contentType = req.headers['content-type'] ?? ''
+    if (!contentType.startsWith('application/json') && !contentType.startsWith('application/ld+json')) {
+      req.headers['content-type'] = 'application/json'
+    }
+  }
+  next()
 }
 
 export async function createApp(config: AppConfig): Promise<AppResult> {
@@ -142,30 +144,21 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
     next()
   })
 
-  // Normalize Content-Type for JSON-only endpoints.
-  // Rewrites any non-JSON Content-Type (missing, text/plain, x-www-form-urlencoded, etc.)
-  // to application/json so express.json() can parse the body.
-  // This allows curl -d '{...}' to work without -H 'Content-Type: application/json'.
-  app.use((req, _res, next) => {
-    if (!isJsonOnlyEndpoint(req.path, req.method)) return next()
-
-    const ct = req.headers['content-type'] ?? ''
-    if (!isJsonContentType(ct)) {
-      req.headers['content-type'] = 'application/json'
-    }
-    next()
-  })
+  app.use(normalizeJsonContentType)
 
   // Body parsing is handled per-route (readJsonBody) so large bodies aren't
   // buffered by a global middleware before the router can check its cache.
-  const __filename = fileURLToPath(import.meta.url)
-  const __dirname = dirname(__filename)
-  app.use('/dashboard-assets', express.static(join(__dirname, 'dashboard')))
-  // In dev (tsx), __dirname resolves to src/ which has no bundle; also serve dist/src/dashboard/
-  app.use(
-    '/dashboard-assets',
-    express.static(join(__dirname, '../dist/src/dashboard')),
-  )
+  const dashboard = join(import.meta.dirname, 'dashboard')
+  if (import.meta.filename.endsWith('.ts')) {
+    // Prefer the watched bundles in dev. A clean checkout serves its CSS
+    // entry point, component sheets, and prebuilt JavaScript directly.
+    const build = express.static(join(import.meta.dirname, '../dist/src/dashboard'))
+    app.use('/dashboard-assets', (req, res, next) => {
+      if (req.path === '/dashboard-bundle.js' || req.path === '/styles.css') return build(req, res, next)
+      next()
+    })
+  }
+  app.use('/dashboard-assets', express.static(dashboard))
 
   createRoutes(
     app,
@@ -193,4 +186,57 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
       ws: wsManager,
     },
   }
+}
+
+export interface RouteDeps {
+  discoveryManager: DiscoveryManager
+  loadManager: LoadManager
+  requestRouter: RequestRouter
+  requestHistoryManager: RequestHistoryManager
+}
+
+export function createRoutes(
+  app: express.Application,
+  discoveryManager: DiscoveryManager,
+  loadManager: LoadManager,
+  requestRouter: RequestRouter,
+  requestHistoryManager: RequestHistoryManager,
+): void {
+  // Per-process secret gating the privacy-sensitive request detail endpoint.
+  // Handed to browsers as an HttpOnly SameSite=Strict cookie with the
+  // dashboard page; same-origin fetches include it automatically.
+  const dashboardSecret = randomBytes(32).toString('hex')
+
+  app.get('/', (_req, res) => {
+    res.cookie('dashboard_token', dashboardSecret, {
+      httpOnly: true,
+      sameSite: 'strict',
+    })
+    res.setHeader('Content-Type', 'text/html')
+    res.send(DASHBOARD_HTML)
+  })
+
+  // Health at root level — used by load balancers and orchestrators
+  app.get('/health', healthHandler(discoveryManager))
+
+  app.get('/v1/models', (_req, res) => {
+    res.json({ object: 'list', data: requestRouter.getModelCatalog() })
+  })
+  setupInferenceRoutes(app, { discoveryManager, loadManager, requestRouter, requestHistoryManager })
+  setupOllamaRoutes(app, discoveryManager)
+  setupAudioRoutes(app, discoveryManager, loadManager, requestRouter, requestHistoryManager)
+  app.use(
+    '/admin',
+    createAdminRouter({
+      discoveryManager,
+      loadManager,
+      requestHistoryManager,
+      dashboardSecret,
+    }),
+  )
+}
+
+/** @deprecated use createRoutes */
+export function setupAllRoutes(app: express.Application, deps: RouteDeps): void {
+  createRoutes(app, deps.discoveryManager, deps.loadManager, deps.requestRouter, deps.requestHistoryManager)
 }

@@ -91,13 +91,7 @@ export function endpointLabel(endpointType) {
 }
 
 export function statusClass(status) {
-  if (status === 'waiting') return 'waiting'
-  if (status === 'running') return 'running'
-  if (status === 'success') return 'success'
-  if (status === 'rejected') return 'rejected'
-  if (status === 'capacity') return 'capacity'
-  if (status === 'aborted') return 'aborted'
-  return 'failed'
+  return ['waiting', 'running', 'success', 'rejected', 'capacity', 'aborted'].includes(status) ? status : 'failed'
 }
 
 export function isCloudRequest(request) {
@@ -120,21 +114,6 @@ export function requestInlineError(request) {
   if (request.error) return request.error
   const lastAttempt = request.attempts?.[request.attempts.length - 1]
   return lastAttempt?.error || null
-}
-
-export function compactPreview(text) {
-  const value = String(text || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!value) return 'No preview'
-
-  const sentenceBreak = value.search(/[.!?]\s/u)
-  if (sentenceBreak > 40 && sentenceBreak < 120) {
-    return value.slice(0, sentenceBreak + 1)
-  }
-
-  if (value.length <= 120) return value
-  return `${value.slice(0, 119)}…`
 }
 
 export function requestPreviewText(request) {
@@ -444,10 +423,6 @@ export function renderRoutingRationale(candidate, winner) {
       </div>
     </div>
   `
-}
-
-export function renderMessageThread(request) {
-  return renderConversationThread(request)
 }
 
 // ─── Conversation Thread Renderer ─────────────────────────────────
@@ -856,49 +831,6 @@ export function renderConversationThread(request) {
         `
         },
       )}
-    </div>
-  `
-}
-
-export function renderAttemptTimeline(attempts = []) {
-  if (!attempts.length) {
-    return html`<div class="empty">No attempt history recorded.</div>`
-  }
-
-  return html`
-    <div class="detail-list">
-      ${attempts.map((attempt) => {
-        const statusBadgeClass =
-          attempt.status === 'success'
-            ? 'b-green'
-            : attempt.status === 'capacity'
-              ? 'b-yellow'
-              : 'b-red'
-        const statusIcon =
-          attempt.status === 'success'
-            ? '✓'
-            : attempt.status === 'capacity'
-              ? '⏳'
-              : '✗'
-        return html`
-          <div class="detail-row">
-            <div class="detail-row-main">
-              <div class="detail-row-title">
-                <span class="attempt-icon">${statusIcon}</span>
-                ${attempt.modelName}
-              </div>
-              <div class="detail-row-sub">
-                ${attempt.nodeHost || 'unknown node'}
-                ${attempt.error ? ` · ${attempt.error}` : ''}
-              </div>
-            </div>
-            <div class="request-side">
-              <span class="badge ${statusBadgeClass}">${attempt.status}</span>
-              <span class="mono muted">${fmt.duration(attempt.latency)}</span>
-            </div>
-          </div>
-        `
-      })}
     </div>
   `
 }
