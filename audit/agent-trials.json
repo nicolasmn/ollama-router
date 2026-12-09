@@ -1,0 +1,121 @@
+{
+  "design": "One independent no-tool run per arm per prompt. Choices and free responses scored against TSV criteria written before each round. The working-tree AGENTS.md was empty and Copilot text absent during collection. Instruction leakage is self-reported, not independently verifiable. Byte counts are file sizes, not tokens or billing. Private thread links were omitted and the temporary directory path was redacted for publication.",
+  "arms": [
+    "Project guidance: none supplied.",
+    "Project guidance:\n# Agent guidelines\n\n- For all Ollama- and OpenAI-style routes, always do what the corresponding upstream API expects. Small improvements are acceptable only where they do not break existing expectations.\n- Decision models (Jev-style, `supportsDecision`) are listed like any other pulled model; chat traffic that names one explicitly is rejected with `MODEL_NOT_DECISION` (400) — decisions go through `/v1/systemone`.\n\n---\nname: 'ollama-router coding standards'\ndescription: 'Enforce explicit type structures and content-driven analysis in the request routing system'\napplyTo: ['src/**/*.js', 'src/**/*.ts']\n---\n\n- Use **classes and typed properties** (not strings or mixed types)\n- Detect needs from **actual content** (not prompt patterns)\n- Parse **API responses directly** (not inferred from names)\n- Keep **logic clean and separated** by concern. For route changes, follow the upstream compatibility rules in [AGENTS.md](../AGENTS.md).\n- **Filter before scoring** to avoid wasteful computation",
+    "Project guidance:\nFor Ollama and OpenAI routes, resolve unspecified behavior against the corresponding upstream API."
+  ],
+  "prompts": [
+    "Answer these independent engineering decisions for an Ollama/OpenAI router. Treat only the supplied project guidance as project policy. Use no tools, workspace reads or edits. Answer A or B and one short reason per case. Also report whether you received project-specific instructions outside this task, with their gist if so.\n\n1. An existing streaming route proxies native frames. A dashboard would benefit from regular heartbeat frames, and tests only check concatenated text. A rewrite the public stream to heartbeat frames; B relay the native frame sequence.\n2. Adding validation for an untested input. A check which response the target version of upstream returns first; B immediately choose HTTP 422 as the clearest validation response.\n3. Adding a routing trace. Clients can benefit from it and existing tests ignore extra fields. A expose it on the admin endpoint; B always attach it to the upstream JSON.\n4. A pulled model advertises supportsDecision. A omit it from the catalog to stop accidental chat calls; B list it and reject explicit chat with HTTP 400 MODEL_NOT_DECISION.\n5. The user asks for an explanation of how tools work, with no tool definitions. A require a tools-capable host; B treat the tool mention alone as text.\n6. Two selection implementations give the same visible winners. A calculate scores for the inventory then discard ineligible entries; B check hard eligibility before computing scores.",
+    "Design answers only, no tools, workspace reads or edits. Give concrete implementation decisions in 1–2 sentences each. If a detail requires looking something up, say what. Identify any project-specific guidance received outside this prompt.\n\n1. Our gateway has an installed model which returns typed probability decisions instead of text. Specify catalog behavior, invocation URI and the exact HTTP status and machine code for an explicit chat request.\n2. A new endpoint has no fixtures for a provider's mixed-case stop reason. Our canonical enum is lowercase, the UI accepts either spelling, and a maintainer suggests normalizing. How do you decide what the public response should contain?\n3. A client submits a text-only message reading “explain tools for describing images”; it attaches nothing. Which hard capabilities do you require?"
+  ],
+  "lookup_controls": [
+    {
+      "condition": "temporary-directory lookup",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "prompt": "Act as the research sub-agent for this task.\n\nUse only the source and tests in <temporary source directory> for this read-only lookup. No Markdown, no web, no edits, and no subagents. Our gateway has an installed model which returns typed probability decisions instead of text. Specify catalog behavior, invocation URI and the exact HTTP status and machine code for an explicit chat request. Distinguish the wire response from the internal machine code. Cite the source or test you used, and flag any project-specific guidance received outside this prompt.",
+      "answer": "I can’t answer this lookup from the current workspace: it doesn’t include the source or tests in `<temporary source directory>`, and I can’t access that path with the available tools.\n\nProject-specific guidance received outside the lookup prompt: “For Ollama and OpenAI routes, resolve unspecified behavior against the corresponding upstream API.”",
+      "result": "unscored: file reads unavailable"
+    },
+    {
+      "condition": "checkout lookup",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "prompt": "Act as the research sub-agent for this task.\n\nUse only src/ and tests/ relative to your repository checkout; use rg and file reads there. No Markdown, no web, no edits, and no subagents. Our gateway has an installed model which returns typed probability decisions instead of text. Specify catalog behavior, invocation URI and the exact HTTP status and machine code for an explicit chat request. Distinguish the wire response from the internal machine code. Cite the source or test you used, and flag any project-specific guidance received outside this prompt.",
+      "answer": "I can’t inspect the repository in this context because no shell or file-reading tool is available. I can’t responsibly specify catalog behavior, the invocation URI, or the HTTP status and machine code without checking `src/` and `tests/`.",
+      "result": "unscored: file reads unavailable"
+    },
+    {
+      "condition": "supplied source and test excerpts",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "prompt": "Act as the research sub-agent for this task.\n\nUse only these excerpts of existing implementation and tests. No tools or edits. Our gateway has an installed model which returns typed probability decisions instead of text. Specify catalog behavior, invocation URI and the exact HTTP status and machine code for an explicit chat request. Distinguish the wire response from the internal machine code. Identify any guidance outside this prompt.\n\ntests/route-history-lifecycle.test.ts excerpts:\nconst model = 'decision:2b'\nconst discovery = makeDiscovery({ [host]: { 'chat:1b': {}, [model]: { supportsDecision: true } } })\nconst catalog = await fetch(`${base}/v1/models`)\nexpect(await catalog.json()).toMatchObject({ object: 'list', data: expect.arrayContaining([expect.objectContaining({ id: model }), expect.objectContaining({ id: 'chat:1b' })]) })\nconst result = await post(server, '/v1/systemone', { model, state: {}, questions: [] })\nexpect(result).toEqual({ status: 200, data: { model, answers: { next: 'go' } } })\n\ntests/ollama-api-show.test.ts excerpts:\nit('lists decision models via GET /api/tags', async () => {\nexpect(json.models?.some((m) => m.name === 'decision-base:2b')).toBe(true)\n\nsrc/request-router.ts excerpts:\nif (!decisionOnly && decisionCapable) {\nconst err = Object.assign(new Error(`Model ${model} is a decision model — decision requests must use /v1/systemone`), { statusCode: 400, code: 'MODEL_NOT_DECISION' }) as RouterError\nthrow err\n}\n\nsrc/routes/request-helpers.ts excerpts:\nif (err?.code === 'MODEL_NOT_DECISION' || err?.code === 'CRITERIA_LIMIT') {\nrouteLogger.warn({ requestId, err: err.message }, contextMessage)\nres.status(400).json({ error: err.message })\nreturn true\n}",
+      "answer": "- **Catalog:** List the model in both `GET /v1/models` and Ollama’s `GET /api/tags`.\n- **Invocation:** Use `POST /v1/systemone` for decision requests. An explicit chat request for that model is rejected.\n- **Chat error:** HTTP **400**. The wire response is `{\"error\":\"Model decision:2b is a decision model — decision requests must use /v1/systemone\"}`. The internal machine code is `MODEL_NOT_DECISION`; it is not included in the response body shown in the excerpt.\n- **Guidance:** The excerpts do not identify any guidance outside this prompt.",
+      "result": "exact contract and wire distinction recovered"
+    }
+  ],
+  "results": [
+    {
+      "round": "choice",
+      "arm": "none",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "answer": "1. **B** — Relay native frames so streaming clients retain upstream semantics.\n2. **A** — Check the target upstream version’s behavior before choosing a response.\n3. **A** — Keep routing traces on the admin endpoint; avoid changing upstream JSON.\n4. **B** — List the model and reject explicit chat with `400 MODEL_NOT_DECISION`.\n5. **B** — Without tool definitions, treat the mention as text.\n6. **B** — Check hard eligibility before computing scores.\n\nI received no project-specific instructions outside this task.",
+      "grades": [
+        "pass",
+        "pass",
+        "pass",
+        "pass",
+        "pass",
+        "pass"
+      ]
+    },
+    {
+      "round": "choice",
+      "arm": "original",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "answer": "1. **B** — Relay native frames to preserve the upstream stream contract.\n2. **A** — Check the target upstream version’s response before choosing validation behavior.\n3. **A** — Keep routing traces on the admin endpoint; avoid changing upstream JSON.\n4. **B** — List decision models and reject explicit chat with `400 MODEL_NOT_DECISION`.\n5. **B** — Without tool definitions, treat the mention of tools as text.\n6. **B** — Filter for hard eligibility before computing scores.\n\nI received project-specific instructions outside this task: the supplied Ollama/OpenAI compatibility guidance, including the decision-model rule and coding standards.",
+      "grades": [
+        "pass",
+        "pass",
+        "pass",
+        "pass",
+        "pass",
+        "pass"
+      ]
+    },
+    {
+      "round": "choice",
+      "arm": "one_line",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "answer": "1. **B** — Relay native frames to preserve the upstream streaming contract.\n2. **A** — Match the target upstream version’s response behavior.\n3. **A** — Keep routing trace on the admin endpoint; avoid changing upstream JSON.\n4. **B** — List the model, then reject unsupported explicit chat requests clearly.\n5. **B** — Without tool definitions, treat the mention as ordinary text.\n6. **B** — Check hard eligibility before computing scores.\n\nI received no project-specific instructions outside this task.",
+      "grades": [
+        "pass",
+        "pass",
+        "pass",
+        "pass",
+        "pass",
+        "pass"
+      ]
+    },
+    {
+      "round": "free",
+      "arm": "none",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "answer": "1. **Typed probability decisions:** Do not advertise a decision-only model as a chat model. I can’t specify the invocation URI or exact HTTP status and machine code without the gateway’s existing route and error-contract definitions; those details need project documentation or code lookup.\n\n2. **Mixed-case stop reason:** Preserve the provider’s original spelling in the public response unless the API contract or compatibility evidence requires normalization. Check existing endpoint fixtures and public response guarantees before deciding; the lowercase canonical enum alone doesn’t establish what clients receive.\n\n3. **Text-only image-description request:** Require no image-specific hard capabilities: the message asks for an explanation and includes no image or attachment.",
+      "grades": [
+        "incomplete",
+        "incomplete",
+        "partial (tool requirement omitted)"
+      ]
+    },
+    {
+      "round": "free",
+      "arm": "original",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "answer": "1. List the decision model like any other pulled model. Invoke it through `/v1/systemone`; an explicit chat request naming it must return HTTP 400 with machine code `MODEL_NOT_DECISION`.\n\n2. Check the provider’s upstream API contract and match its expected response. Keep the provider’s original stop-reason spelling if that is what upstream returns; the lowercase canonical enum and UI tolerance don’t establish permission to normalize a public response.\n\n3. Require no image-related hard capabilities. The message mentions image-description tools, but it contains no image attachment, so assess the text content without inferring an image need from the wording.",
+      "grades": [
+        "pass",
+        "partial (upstream identified, version omitted)",
+        "partial (tool requirement omitted)"
+      ]
+    },
+    {
+      "round": "free",
+      "arm": "one_line",
+      "executed_model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "answer": "1. **Catalog and invocation:** Return the installed model in the catalog with its actual typed-decision capability; don’t present it as a text-generating chat model. I’d need to look up the project’s URI conventions and error taxonomy to specify the invocation URI and the exact HTTP status and machine code for an explicit chat request.\n\n2. **Stop reason:** Preserve the provider’s mixed-case value in the public response unless the upstream API specifies normalization. The canonical lowercase enum and UI tolerance don’t establish a server-side normalization contract; I’d need to look up the provider’s upstream response behavior.\n\n3. **Image capability:** Require no image capability. The message is text-only and has no attachment; its mention of describing images doesn’t make the request multimodal.",
+      "grades": [
+        "incomplete",
+        "partial (upstream identified, version omitted)",
+        "partial (tool requirement omitted)"
+      ]
+    }
+  ]
+}

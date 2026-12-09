@@ -158,11 +158,9 @@ export function maxChoiceCriteria(reqBody: Record<string, unknown> | null | unde
   return max
 }
 
-export interface SelectionOptions {
-  decisionOnly?: boolean
-  // Largest criteria set in the request, for decision-model cap filtering.
-  maxCriteria?: number
-}
+export type SelectionOptions =
+  | { decisionOnly?: false; maxCriteria?: never }
+  | { decisionOnly: true; maxCriteria?: number }
 
 export class RequestRouter {
   readonly discovery: DiscoveryManager
@@ -749,12 +747,15 @@ export class RequestRouter {
     reqBody: Record<string, unknown>,
     options: SelectionOptions = {},
   ): RoutingCandidate[] | null {
+    if (options.decisionOnly) {
+      options = { decisionOnly: true, maxCriteria: maxChoiceCriteria(reqBody) }
+    }
     const isVirtual = VIRTUAL_MODELS.has(model)
     if (isVirtual) {
-      return this._selectVirtual(model, analysis, { ...options, maxCriteria: maxChoiceCriteria(reqBody) })
+      return this._selectVirtual(model, analysis, options)
     }
     try {
-      return this._selectConcrete(model, { ...options, maxCriteria: maxChoiceCriteria(reqBody) })
+      return this._selectConcrete(model, options)
     } catch (err) {
       const routerErr = err as RouterError
       if (routerErr.code === 'MODEL_NOT_FOUND' && ROUTER_FALLBACK_TO_AUTO) {
@@ -762,7 +763,7 @@ export class RequestRouter {
           { model },
           'Model not found — falling back to auto routing',
         )
-        return this._selectVirtual('auto', analysis, { ...options, maxCriteria: maxChoiceCriteria(reqBody) })
+        return this._selectVirtual('auto', analysis, options)
       }
       throw err
     }

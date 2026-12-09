@@ -29,8 +29,8 @@ describe('RequestHistoryManager', () => {
     })
 
     history.recordSelection('req-1', [
-      { nodeHost: 'http://node-a:11434', modelName: 'gemma4:e4b', score: 18.447 } as any,
-      { nodeHost: 'http://node-b:11434', modelName: 'gemma4:26b', score: 17.2 } as any,
+      { nodeHost: 'http://node-a:11434', modelName: 'gemma4:e4b', score: 18.447 },
+      { nodeHost: 'http://node-b:11434', modelName: 'gemma4:26b', score: 17.2 },
     ])
     history.recordAttempt('req-1', {
       nodeHost: 'http://node-a:11434',

@@ -3,6 +3,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { loadMetrics, saveMetrics } from '../src/metrics-store.js'
+import { ModelInfo, ModelProfile, NodeInfo } from '../src/models.js'
 import type { PersistedModelMetrics } from '../src/metrics-store.js'
 
 const TMP = join(tmpdir(), `metrics-store-test-${process.pid}`)
@@ -11,16 +12,17 @@ function makeTmpPath(name = 'metrics.json'): string {
   return join(TMP, name)
 }
 
-type RawModel = Partial<Pick<PersistedModelMetrics, 'recentLatency' | 'recentTps' | 'recentTtft' | 'recentLoadMs' | 'systemoneMaxCriteria' | 'failures'>>
-
 function makeNodes(
-  entries: Record<string, Record<string, RawModel>>,
-): Map<string, { models: Map<string, RawModel> }> {
-  const nodes = new Map<string, { models: Map<string, RawModel> }>()
+  entries: Record<string, Record<string, Partial<PersistedModelMetrics>>>,
+): Map<string, NodeInfo> {
+  const nodes = new Map<string, NodeInfo>()
   for (const [host, models] of Object.entries(entries)) {
-    nodes.set(host, {
-      models: new Map(Object.entries(models).map(([name, metrics]) => [name, metrics])),
-    })
+    const node = new NodeInfo(host)
+    for (const [name, metrics] of Object.entries(models)) {
+      const model = new ModelInfo(name, 'test', 0, new ModelProfile())
+      node.models.set(name, Object.assign(model, metrics))
+    }
+    nodes.set(host, node)
   }
   return nodes
 }
@@ -70,7 +72,7 @@ describe('metrics-store', () => {
         },
       })
 
-      saveMetrics(path, nodes as any)
+      saveMetrics(path, nodes)
       const { metrics, knownNodes } = loadMetrics(path)
 
       expect(metrics.size).toBe(2)
@@ -95,17 +97,9 @@ describe('metrics-store', () => {
 
     it('persists measured footprints and learned node memory, even for models without other stats', () => {
       const path = makeTmpPath()
-      const nodes = new Map<string, any>([
-        [
-          'http://node-a:11434',
-          {
-            models: new Map([['gemma4:e4b', { measuredFootprint: 7_400_000_000 }]]),
-            cloud: false,
-            mac: null,
-            memory: { fitBytes: 10, noFitBytes: 22, maxLoaded: 2, maxSeenLoaded: 3, lastSnapshot: [] },
-          },
-        ],
-      ])
+      const host = 'http://node-a:11434'
+      const nodes = makeNodes({ [host]: { 'gemma4:e4b': { measuredFootprint: 7_400_000_000 } } })
+      nodes.get(host)!.memory = { fitBytes: 10, noFitBytes: 22, maxLoaded: 2, maxSeenLoaded: 3, lastSnapshot: [] }
       saveMetrics(path, nodes)
       const { metrics, nodeMemory } = loadMetrics(path)
       expect(metrics.get('http://node-a:11434')!.get('gemma4:e4b')!.measuredFootprint).toBe(7_400_000_000)
@@ -120,11 +114,17 @@ describe('metrics-store', () => {
           'warm-model': { recentLatency: 300, recentTps: 10, failures: 0 },
         },
       })
-      saveMetrics(path, nodes as any)
+      saveMetrics(path, nodes)
       const { metrics } = loadMetrics(path)
       const nodeA = metrics.get('http://node-a:11434')!
       expect(nodeA.has('cold-model')).toBe(false)
       expect(nodeA.has('warm-model')).toBe(true)
+    })
+
+    it('persists a nonzero request count even without timing samples', () => {
+      const path = makeTmpPath()
+      saveMetrics(path, makeNodes({ 'http://node-a': { 'counted': { totalRequests: 3 } } }))
+      expect(loadMetrics(path).metrics.get('http://node-a')?.get('counted')?.totalRequests).toBe(3)
     })
 
     it('skips nodes with all-zero-metric models', () => {
@@ -134,7 +134,7 @@ describe('metrics-store', () => {
           'model-a': { recentLatency: 0, recentTps: 0, failures: 0 },
         },
       })
-      saveMetrics(path, nodes as any)
+      saveMetrics(path, nodes)
       const { metrics } = loadMetrics(path)
       expect(metrics.size).toBe(0)
     })
@@ -146,7 +146,7 @@ describe('metrics-store', () => {
           'gemma4:e4b': { recentLatency: 100, recentTps: 5, failures: 0 },
         },
       })
-      expect(() => saveMetrics(path, nodes as any)).not.toThrow()
+      expect(() => saveMetrics(path, nodes)).not.toThrow()
       const { metrics } = loadMetrics(path)
       expect(metrics.size).toBe(1)
     })
@@ -158,14 +158,14 @@ describe('metrics-store', () => {
           'gemma4:e4b': { recentLatency: 100, recentTps: 5, failures: 0 },
         },
       })
-      saveMetrics(path, nodes1 as any)
+      saveMetrics(path, nodes1)
 
       const nodes2 = makeNodes({
         'http://node-b:11434': {
           'gemma4:26b': { recentLatency: 700, recentTps: 7, failures: 2 },
         },
       })
-      saveMetrics(path, nodes2 as any)
+      saveMetrics(path, nodes2)
 
       const { metrics } = loadMetrics(path)
       expect(metrics.has('http://node-a:11434')).toBe(false)
@@ -182,7 +182,7 @@ describe('metrics-store', () => {
           'cold-model': { recentLatency: 0, recentTps: 0, failures: 0 },
         },
       })
-      saveMetrics(path, nodes as any)
+      saveMetrics(path, nodes)
       const { knownNodes } = loadMetrics(path)
       expect(knownNodes).toContain('http://node-a:11434')
       expect(knownNodes).toContain('http://node-cold:11434')

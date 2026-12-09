@@ -17,15 +17,11 @@ import { DiscoveryManager } from '../src/discovery-manager.js'
 import { RequestHistoryManager } from '../src/request-history.js'
 import { NodeInfo, ModelInfo, ModelProfile } from '../src/models.js'
 import type { ModelProfileData } from '../src/models.js'
-import { setupChatRoutes } from '../src/routes/chat.js'
-import { setupEmbeddingsRoutes } from '../src/routes/embeddings.js'
-import { setupResponsesRoutes } from '../src/routes/responses.js'
+import { createRoutes } from '../src/routes/index.js'
 import { setupSystemoneRoutes } from '../src/routes/systemone.js'
 
 function makeDiscovery(nodes: Record<string, Record<string, ModelProfileData>>): DiscoveryManager {
   const dm = new DiscoveryManager({ ollamaNodes: [] })
-  ;(dm as any).getScanStatus = () => ({ inProgress: false, lastScanMs: Date.now(), lastScanAgo: 0 })
-  ;(dm as any).discoverNetworkNodes = jest.fn(async () => {})
   for (const [host, models] of Object.entries(nodes)) {
     const node = new NodeInfo(host, false)
     node.reachable = true
@@ -45,10 +41,7 @@ function makeApp(
   const app = express()
   app.use(express.json())
   const router = new RequestRouter(discovery, loadManager)
-  setupChatRoutes(app, discovery, loadManager, router, requestHistoryManager)
-  setupEmbeddingsRoutes(app, discovery, loadManager, router, requestHistoryManager)
-  setupResponsesRoutes(app, discovery, loadManager, router, requestHistoryManager)
-  setupSystemoneRoutes(app, discovery, loadManager, router, requestHistoryManager)
+  createRoutes(app, discovery, loadManager, router, requestHistoryManager)
   return app
 }
 
@@ -162,6 +155,44 @@ describe('Route history lifecycle — finishRequest on early exit', () => {
         expect(entry.responseStatus).toBe(404)
       } finally { await close(server) }
     })
+  })
+
+  it('lists pulled decision models and forwards only the systemone request to the upstream', async () => {
+    const model = 'decision:2b'
+    const upstreamCalls: string[] = []
+    const upstreamApp = express()
+    upstreamApp.use(express.json())
+    upstreamApp.use((req, res) => {
+      upstreamCalls.push(req.path)
+      res.json({ model: req.body.model, answers: { next: 'go' } })
+    })
+    const upstream = await listen(upstreamApp)
+    try {
+      const host = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+      const discovery = makeDiscovery({ [host]: { 'chat:1b': {}, [model]: { supportsDecision: true } } })
+      const server = await listen(makeApp(discovery, loadManager, history))
+      try {
+        const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+        const catalog = await fetch(`${base}/v1/models`)
+        expect(catalog.status).toBe(200)
+        expect(await catalog.json()).toMatchObject({
+          object: 'list',
+          data: expect.arrayContaining([expect.objectContaining({ id: model }), expect.objectContaining({ id: 'chat:1b' })]),
+        })
+
+        for (const path of ['/v1/chat/completions', '/api/chat']) {
+          expect(await post(server, path, { model, messages: [{ role: 'user', content: 'hi' }] })).toEqual({
+            status: 400, data: { error: expect.stringContaining('/v1/systemone') },
+          })
+          expect(lastEntry()).toMatchObject({ status: 'failed', failureCategory: 'wrong_model_type' })
+        }
+        expect(upstreamCalls).toEqual([])
+
+        const result = await post(server, '/v1/systemone', { model, state: {}, questions: [] })
+        expect(result).toEqual({ status: 200, data: { model, answers: { next: 'go' } } })
+        expect(upstreamCalls).toEqual(['/v1/systemone'])
+      } finally { await close(server) }
+    } finally { await close(upstream) }
   })
 
   describe('systemone criteria limits', () => {

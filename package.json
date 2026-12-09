@@ -13,8 +13,8 @@
     "check": "npm run typecheck && npm run lint && npm test",
     "service": "node scripts/service.js",
     "test": "node --experimental-vm-modules node_modules/.bin/jest",
-    "lint": "eslint src/ index.ts",
-    "lint:fix": "eslint src/ index.ts --fix",
+    "lint": "eslint src/ tests/ index.ts",
+    "lint:fix": "eslint src/ tests/ index.ts --fix",
     "format": "prettier --write src/ index.ts *.md",
     "format:check": "prettier --check src/ index.ts *.md"
   },

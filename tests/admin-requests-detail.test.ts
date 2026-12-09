@@ -73,8 +73,10 @@ describe('admin request detail endpoint', () => {
 
     const detail = await get(server, '/admin/requests/req-detail', 'test-secret')
     expect(detail.status).toBe(200)
-    expect((detail.data as any).requestId).toBe('req-detail')
-    expect((detail.data as any).messageList[0].content).toBe('hello there')
+    expect(detail.data).toMatchObject({
+      requestId: 'req-detail',
+      messageList: [{ content: 'hello there' }],
+    })
 
     const missing = await get(server, '/admin/requests/nope', 'test-secret')
     expect(missing.status).toBe(404)
@@ -96,7 +98,7 @@ describe('admin request detail endpoint', () => {
 
     const noCookie = await get(server, '/admin/requests/req-gate')
     expect(noCookie.status).toBe(403)
-    expect((noCookie.data as any).error).toBe('Forbidden')
+    expect(noCookie.data).toMatchObject({ error: 'Forbidden' })
 
     const wrongToken = await get(server, '/admin/requests/req-gate', 'wrong-value')
     expect(wrongToken.status).toBe(403)

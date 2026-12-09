@@ -1,22 +1,16 @@
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals'
+import assert from 'node:assert/strict'
 import { RequestRouter } from '../src/request-router.js'
 import { LoadManager } from '../src/load-manager.js'
 import { DiscoveryManager } from '../src/discovery-manager.js'
 import { ModelInfo, ModelProfile, NodeInfo } from '../src/models.js'
 import { forceModelStore } from '../src/force-model-store.js'
 import type { ModelProfileData } from '../src/models.js'
-import { jest } from '@jest/globals'
 
 function makeDiscovery(
   nodes: Record<string, Record<string, ModelProfileData>>,
 ): DiscoveryManager {
   const dm = new DiscoveryManager({ ollamaNodes: [] })
-  ;(dm as any).getScanStatus = () => ({
-    inProgress: false,
-    lastScanMs: Date.now(),
-    lastScanAgo: 0,
-  })
-  ;(dm as any).discoverNetworkNodes = jest.fn(async () => {})
   for (const [host, models] of Object.entries(nodes)) {
     const node = new NodeInfo(host, false)
     node.reachable = true
@@ -71,12 +65,11 @@ describe('RequestRouter — force-model override', () => {
       // Without override, auto routing would pick gemma4:e4b (higher capability score).
       // Force qwen2.5:7b instead.
       forceModelStore.set('qwen2.5:7b')
-      const result = (await router.selectForChat({
+      const result = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
-      expect(Array.isArray(result)).toBe(true)
-      expect(result.length).toBeGreaterThan(0)
+      })
+      assert.ok(result?.length)
       for (const c of result) expect(c.modelName).toBe('qwen2.5:7b')
     })
 
@@ -98,10 +91,11 @@ describe('RequestRouter — force-model override', () => {
         messages: [{ role: 'user', content: 'hi' }],
       })
       // Second request — normal scoring should pick gemma4:e4b
-      const result = (await router.selectForChat({
+      const result = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
+      })
+      assert.ok(result?.length)
       expect(result[0].modelName).toBe('gemma4:e4b')
     })
 
@@ -112,14 +106,15 @@ describe('RequestRouter — force-model override', () => {
         messages: [{ role: 'user', content: 'hi' }],
       })
       // Router treats unknown forced model same as unknown explicit model → null or 404
-      expect(result === null || (result as any).length === 0).toBe(true)
+      expect(result === null || result.length === 0).toBe(true)
     })
 
     it('no override set → normal routing unchanged', async () => {
-      const result = (await router.selectForChat({
+      const result = await router.selectForChat({
         model: 'auto',
         messages: [{ role: 'user', content: 'hi' }],
-      })) as any[]
+      })
+      assert.ok(result?.length)
       expect(result[0].modelName).toBe('gemma4:e4b')
     })
   })

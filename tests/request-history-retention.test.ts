@@ -80,10 +80,10 @@ describe('RequestHistoryManager retention caps', () => {
       analysis: {},
     })
 
-    const images = (history.getRequestDetail('req-cap-images')!.messageList[0] as any).images
+    const images = history.getRequestDetail('req-cap-images')?.messageList[0].images
     expect(images).toHaveLength(1)
-    expect(images[0].url).toContain('truncated')
-    expect(images[0].url.length).toBeLessThan(70_000)
+    expect(images?.[0].url).toContain('truncated')
+    expect(images?.[0].url.length).toBeLessThan(70_000)
   })
 
   it('caps cumulative streamed assistant output', () => {

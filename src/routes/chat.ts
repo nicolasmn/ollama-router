@@ -12,7 +12,6 @@ import {
   handleStreamingRequest,
   tryCandidatesWithRetry,
 } from './request-helpers.js'
-import type { RoutingCandidate } from '../request-router.js'
 
 const logger = createLogger('chat')
 

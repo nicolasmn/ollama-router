@@ -185,10 +185,11 @@ describe('native pass-through routes', () => {
       body: JSON.stringify(payload),
     })
     expect(response.status).toBe(200)
-    const content = (upstreamBody as any)?.messages?.[0]?.content as Array<Record<string, unknown>>
-    expect(content[1]).toEqual({
-      type: 'image_url',
-      image_url: { url: `data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==` },
+    expect(upstreamBody).toMatchObject({
+      messages: [{ content: [expect.anything(), {
+        type: 'image_url',
+        image_url: { url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==' },
+      }] }],
     })
   })
 
@@ -324,7 +325,7 @@ describe('/v1/messages route', () => {
         res.end(JSON.stringify({
           id: 'msg_test', type: 'message', role: 'assistant',
           content: [{ type: 'text', text: 'ok' }],
-          model: (upstreamBody as any).model,
+          model: upstreamBody!.model,
           stop_reason: 'end_turn', stop_sequence: null,
           usage: { input_tokens: 5, output_tokens: 1 },
         }))

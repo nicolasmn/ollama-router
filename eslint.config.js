@@ -23,6 +23,21 @@ export default tseslint.config(
     },
   },
   {
+    files: ['src/**/*.ts', 'index.ts'],
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'error',
+    },
+  },
+  {
+    files: ['src/{request-analyzer,request-router,routing-score}.ts'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        paths: ['express'],
+        patterns: ['express/*', '**/routes', '**/routes/**'],
+      }],
+    },
+  },
+  {
     files: ['**/*.js'],
     ...tseslint.configs.disableTypeChecked,
   },

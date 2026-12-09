@@ -9,8 +9,6 @@ function makeDiscovery(
   nodes: Record<string, Record<string, ModelProfileData>>,
 ): DiscoveryManager {
   const dm = new DiscoveryManager({ ollamaNodes: [] })
-  ;(dm as any).getScanStatus = () => ({ inProgress: false, lastScanMs: Date.now(), lastScanAgo: 0 })
-  ;(dm as any).discoverNetworkNodes = jest.fn(async () => {})
   for (const [host, models] of Object.entries(nodes)) {
     const node = new NodeInfo(host, false)
     node.reachable = true
@@ -130,9 +128,9 @@ describe('Unknown model — cancel and fallback', () => {
         { model: 'ghost-model:7b', messages: [{ role: 'user', content: 'hi' }] },
       )
       expect(result).not.toBeNull()
-      const candidates = Array.isArray(result) ? result : [result]
+      const candidates = result ?? []
       expect(candidates.length).toBeGreaterThan(0)
-      for (const c of candidates) expect((c as any).modelName).not.toBe('ghost-model:7b')
+      for (const c of candidates) expect(c.modelName).not.toBe('ghost-model:7b')
     })
 
     it('returns embedding candidate for unknown embed model', async () => {
@@ -143,11 +141,11 @@ describe('Unknown model — cancel and fallback', () => {
         { model: 'ghost-embed:latest', input: 'hello' },
       )
       expect(result).not.toBeNull()
-      const candidates = Array.isArray(result) ? result : [result]
+      const candidates = result ?? []
       expect(candidates.length).toBeGreaterThan(0)
       for (const c of candidates) {
-        expect((c as any).modelName).not.toBe('ghost-embed:latest')
-        expect((c as any).modelInfo.profile.isEmbedding).toBe(true)
+        expect(c.modelName).not.toBe('ghost-embed:latest')
+        expect(c.modelInfo.profile.isEmbedding).toBe(true)
       }
     })
 
