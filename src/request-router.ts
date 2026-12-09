@@ -182,27 +182,20 @@ export class RequestRouter {
     return this.analyzer.analyze(reqBody, endpointType)
   }
 
-  /**
-   * Applies a pending force-model override to the request body.
-   * Mutates reqBody.model so downstream candidate selection uses the forced model.
-   * Returns the forced model name, or null if no override was active.
-   */
-  private _applyOverride(reqBody: Record<string, unknown>): string | null {
+  private _consumeOverride(requestedModel: unknown): string | null {
     const forced = forceModelStore.consume()
     if (!forced) return null
     logger.info(
-      { forcedModel: forced, originalModel: reqBody.model },
+      { forcedModel: forced, originalModel: requestedModel },
       'Force-model override applied — bypassing normal routing',
     )
-    reqBody.model = forced
     return forced
   }
 
   /** Resolve a tagless requested name without rewriting the body: raw
    *  forwarding checks the original `model` against the chosen one, so a
    *  rewritten body would make the router send stale raw bytes upstream. */
-  private _resolveRequestModel(reqBody: Record<string, unknown>): string {
-    const name = reqBody.model
+  private _resolveRequestModel(name: unknown): string {
     if (typeof name !== 'string') return ''
     if (VIRTUAL_MODELS.has(name)) return name
     const known = new Set<string>()
@@ -288,7 +281,7 @@ export class RequestRouter {
   ): Promise<RoutingCandidate[] | null> {
     if (signal?.aborted) return null
     const originalModel = (reqBody.model as string) || 'auto'
-    const forcedModel = this._applyOverride(reqBody)
+    const forcedModel = this._consumeOverride(reqBody.model)
 
     // Conversation fast-path: running threads with a stable conversation id
     // reuse the previous routing decision without re-analyzing the body.
@@ -309,7 +302,7 @@ export class RequestRouter {
     await this._performOnRequestScan()
     if (signal?.aborted) return null
     const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, task)
-    const model = this._resolveRequestModel(reqBody) || 'auto'
+    const model = this._resolveRequestModel(forcedModel ?? reqBody.model) || 'auto'
     logger.debug({ model, originalModel, forced: !!forcedModel, ...finalAnalysis }, 'Routing analysis')
 
     let result: RoutingCandidate[] | null
@@ -341,8 +334,8 @@ export class RequestRouter {
     await this._performOnRequestScan()
     if (signal?.aborted) return null
     const originalModel = (reqBody.model as string) || 'auto'
-    const forcedModel = this._applyOverride(reqBody)
-    const model = this._resolveRequestModel(reqBody) || 'auto'
+    const forcedModel = this._consumeOverride(reqBody.model)
+    const model = this._resolveRequestModel(forcedModel ?? reqBody.model) || 'auto'
     const maxCriteria = maxChoiceCriteria(reqBody)
     if (!VIRTUAL_MODELS.has(model) && maxCriteria > 0) {
       // The limit belongs to the model, not to an individual host.
@@ -397,7 +390,7 @@ export class RequestRouter {
     if (signal?.aborted) return null
     await this._performOnRequestScan()
     if (signal?.aborted) return null
-    const requestedModel = this._resolveRequestModel(reqBody) || 'auto-fast'
+    const requestedModel = this._resolveRequestModel(reqBody.model) || 'auto-fast'
     const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, 'audio')
     const capability = taskType === 'speech' ? 'speech' : 'audio'
 
@@ -596,7 +589,7 @@ export class RequestRouter {
     const cached = this.#routingCache.get(key)
     if (!cached || Date.now() - cached.cachedAt > ROUTING_CACHE_TTL_MS) return null
     const top = cached.candidates[0]
-    if (!top || !this._candidateStillViable(top)) return null
+    if (!top || !this._canReuseCandidate(top)) return null
     return cached.candidates
   }
 
@@ -608,9 +601,9 @@ export class RequestRouter {
     }
   }
 
-  /** Returns true when the cached candidate is still reachable, available, and
-   *  has capacity — otherwise the caller falls through to full routing. */
-  private _candidateStillViable(candidate: RoutingCandidate): boolean {
+  /** Both caches must yield to the next one-shot model override. */
+  private _canReuseCandidate(candidate: RoutingCandidate): boolean {
+    if (forceModelStore.get()) return false
     const node = this.discovery.getNodes().get(candidate.nodeHost)
     if (!node || !node.reachable) return false
     if (!node.models.has(candidate.modelName)) return false
@@ -639,7 +632,7 @@ export class RequestRouter {
     const cached = this.#conversationCache.get(key)
     if (!cached || Date.now() - cached.cachedAt > ROUTING_CONV_TTL_MS) return null
     const top = cached.candidates[0]
-    if (!top || !this._candidateStillViable(top)) return null
+    if (!top || !this._canReuseCandidate(top)) return null
     return cached.candidates
   }
 

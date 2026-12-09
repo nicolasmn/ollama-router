@@ -2,7 +2,6 @@
 import { request } from 'undici'
 import { pipeline } from 'node:stream/promises'
 import { Transform } from 'node:stream'
-import { buffer } from 'node:stream/consumers'
 import type { Request, Response } from 'express'
 import { INFERENCE_TIMEOUT } from '../config.js'
 import { createLogger } from '../logger.js'
@@ -23,12 +22,20 @@ const APPROX_CHARS_PER_TOKEN = 4
 // Helpers
 // ---------------------------------------------------------------------------
 
+export async function readRawBody(req: Request): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+  }
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+}
+
 export async function readJsonBody(req: Request): Promise<{ body: Record<string, unknown>; raw: Buffer | null }> {
   // Middleware may have already consumed the stream.
   if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
     return { body: req.body, raw: null }
   }
-  const raw = await buffer(req)
+  const raw = await readRawBody(req)
   try {
     return { body: JSON.parse(raw.toString('utf8') || '{}') ?? {}, raw }
   } catch {

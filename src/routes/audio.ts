@@ -12,7 +12,6 @@
 // model field is rewritten.
 import { request } from 'undici'
 import { pipeline } from 'node:stream/promises'
-import { buffer } from 'node:stream/consumers'
 import { Transform } from 'node:stream'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -23,7 +22,7 @@ import type { DiscoveryManager } from '../discovery-manager.js'
 import type { LoadManager } from '../routing-state.js'
 import type { RequestRouter } from '../request-router.js'
 import type { RequestHistoryManager } from '../request-history.js'
-import { makeRequestId } from './request-helpers.js'
+import { makeRequestId, readRawBody } from './request-helpers.js'
 
 const logger = pino()
 
@@ -179,7 +178,7 @@ async function handleAudioRequest(
   res.once('close', onClientClose)
   try {
     const requestId = makeRequestId()
-    const raw = await buffer(req)
+    const raw = await readRawBody(req)
     const contentType = req.headers['content-type'] ?? 'application/json'
     const isMultipart = contentType.toLowerCase().startsWith('multipart/form-data')
     const taskType: AudioTaskType =

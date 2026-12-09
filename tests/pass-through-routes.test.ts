@@ -1,12 +1,12 @@
-import { postJson, startServer, close, listen, serverUrl } from './fixtures.js'
-import type { RequestRouter } from '../src/request-router.js'
+import { postJson, startServer, close, listen, makeDiscovery, serverUrl } from './fixtures.js'
+import { RequestRouter } from '../src/request-router.js'
 import { json as readJson } from 'node:stream/consumers'
 import { describe, it, expect, afterEach, jest, beforeAll, afterAll } from '@jest/globals'
 import express, { type Express } from 'express'
 import http from 'node:http'
 import { createRoutes, isJsonOnlyEndpoint, normalizeJsonContentType } from '../src/app.js'
 import type { DiscoveryManager } from '../src/discovery-manager.js'
-import type { LoadManager } from '../src/routing-state.js'
+import { LoadManager } from '../src/routing-state.js'
 import type { RequestHistoryManager } from '../src/request-history.js'
 import { setupOllamaRoutes } from '../src/routes/ollama.js'
 import { ModelInfo, ModelProfile, type NodeInfo, type ThinkingMetadata } from '../src/models.js'
@@ -72,6 +72,64 @@ async function startInference(upstreamBase: string, model: string, selector: 'se
 }
 
 describe('native pass-through routes', () => {
+  it('sends a one-shot model override upstream before and after the routing cache is warm', async () => {
+    const requested = 'original:latest'
+    const forced = 'forced:latest'
+    const received: string[] = []
+    const upstream = express()
+    upstream.post('/v1/chat/completions', express.json(), (req, res) => {
+      received.push(req.body.model)
+      res.json({ model: req.body.model, choices: [] })
+    })
+    upstreamServer = await listen(upstream)
+    const discovery = makeDiscovery({ [serverUrl(upstreamServer)]: { [requested]: {}, [forced]: {} } })
+    const load = new LoadManager({ maxConcurrentPerNode: 3 })
+    const app = express()
+    createRoutes(app, discovery, load, new RequestRouter(discovery, load), createRequestHistoryManager())
+    routerServer = await listen(app)
+    const base = serverUrl(routerServer)
+    const chat = { model: requested, conversation_id: 'thread', messages: [{ role: 'user', content: 'hi' }] }
+
+    try {
+      for (const expected of [forced, requested, forced, requested]) {
+        if (expected === forced) {
+          expect((await postJson(base, '/admin/force-model', { model: forced })).status).toBe(200)
+        }
+        const reply = await postJson(base, '/v1/chat/completions', chat)
+        expect(reply.status).toBe(200)
+        expect(await reply.json()).toMatchObject({ model: expected })
+        expect(received.at(-1)).toBe(expected)
+      }
+    } finally {
+      await fetch(base + '/admin/force-model', { method: 'DELETE' })
+    }
+  })
+
+  it.each([
+    ['DELETE', '/api/delete', 200, { model: 'text' }, ''],
+    ['DELETE', '/api/delete', 404, { model: 'missing' }, '{"error":"model not found"}'],
+    ['POST', '/api/copy', 200, { source: 'text', destination: 'copy' }, '{"status":"success"}'],
+    ['POST', '/api/copy', 404, { source: 'missing', destination: 'copy' }, '{"error":"model not found"}'],
+  ] as const)('forwards the upstream %s %s response with status %i', async (method, path, status, body, reply) => {
+    let forwarded: unknown
+    upstreamServer = await listen(async (req, res) => {
+      forwarded = { method: req.method, path: req.url, body: await readJson(req) }
+      res.statusCode = status
+      if (reply) res.setHeader('content-type', 'application/json')
+      res.end(reply)
+    })
+    const app = express()
+    setupOllamaRoutes(app, makeDiscovery({ [serverUrl(upstreamServer)]: {} }))
+    routerServer = await listen(app)
+
+    const response = await fetch(serverUrl(routerServer) + path, {
+      method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    expect(forwarded).toEqual({ method, path, body })
+    expect(response.status).toBe(status)
+    expect(response.headers.get('content-type')).toBe(reply ? 'application/json' : null)
+    expect(await response.text()).toBe(reply)
+  })
 
   it('passes chat body through to upstream /v1/chat/completions (only model is rewritten)', async () => {
     let upstreamBody: Record<string, unknown> | null = null

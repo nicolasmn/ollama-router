@@ -302,10 +302,10 @@ export function setupOllamaRoutes(
   }
 
   for (const endpoint of ['/api/pull', '/api/push', '/api/create']) {
-    app.post(endpoint, (req, res) => proxyModelRequest(req, res, discoveryManager, endpoint, true))
+    app.post(endpoint, (req, res) => proxyModelRequest(req, res, discoveryManager, endpoint, INFERENCE_TIMEOUT))
   }
-  app.post('/api/copy', (req, res) => proxyModelRequest(req, res, discoveryManager, '/api/copy', false))
-  app.delete('/api/delete', (req, res) => proxyModelRequest(req, res, discoveryManager, '/api/delete', false))
+  app.post('/api/copy', (req, res) => proxyModelRequest(req, res, discoveryManager, '/api/copy', 30_000))
+  app.delete('/api/delete', (req, res) => proxyModelRequest(req, res, discoveryManager, '/api/delete', 30_000))
 
   app.head('/api/blobs/:digest', async (req, res) => {
     const nodeHost = firstReachableNode(discoveryManager)
@@ -377,7 +377,7 @@ async function proxyModelRequest(
   res: Response,
   discoveryManager: DiscoveryManager,
   endpoint: string,
-  streaming: boolean,
+  timeout: number,
 ): Promise<void> {
   const { body } = await readJsonBody(req)
   const host = firstReachableNode(discoveryManager)
@@ -385,7 +385,6 @@ async function proxyModelRequest(
     res.status(503).json({ error: 'No reachable nodes' })
     return
   }
-  const timeout = streaming ? INFERENCE_TIMEOUT : 30_000
   try {
     const upstream = await request(`${host}${endpoint}`, {
       method: req.method as Dispatcher.HttpMethod,
@@ -395,16 +394,9 @@ async function proxyModelRequest(
       bodyTimeout: timeout,
     })
     res.status(upstream.statusCode)
-    if (streaming) {
-      const contentType = upstream.headers['content-type']
-      if (contentType) res.setHeader('content-type', contentType)
-      await pipeline(upstream.body, res)
-    } else if (upstream.statusCode === 200) {
-      res.json(await upstream.body.json())
-    } else {
-      res.end()
-      await upstream.body.dump()
-    }
+    const contentType = upstream.headers['content-type']
+    if (contentType) res.setHeader('content-type', contentType)
+    await pipeline(upstream.body, res)
   } catch (err) {
     logger.error({ err }, `${req.method} ${endpoint} upstream error`)
     if (!res.headersSent) res.status(503).json({ error: 'Upstream error' })

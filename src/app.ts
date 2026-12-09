@@ -150,11 +150,13 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
   // buffered by a global middleware before the router can check its cache.
   const dashboard = join(import.meta.dirname, 'dashboard')
   if (import.meta.filename.endsWith('.ts')) {
-    // Prefer the watched bundles in dev. A clean checkout serves its CSS
-    // entry point, component sheets, and prebuilt JavaScript directly.
+    // npm run dev rebuilds CSS on edit. Direct tsx runs read the source sheets.
+    const watchingBundles = process.env.npm_lifecycle_event === 'dev'
     const build = express.static(join(import.meta.dirname, '../dist/src/dashboard'))
     app.use('/dashboard-assets', (req, res, next) => {
-      if (req.path === '/dashboard-bundle.js' || req.path === '/styles.css') return build(req, res, next)
+      if (req.path === '/dashboard-bundle.js' || (watchingBundles && req.path === '/styles.css')) {
+        return build(req, res, next)
+      }
       next()
     })
   }
