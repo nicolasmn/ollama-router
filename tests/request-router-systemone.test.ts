@@ -1,3 +1,4 @@
+import { makeDiscovery } from './fixtures.js'
 // request-router-systemone.test.ts — /v1/systemone routes ONLY decision models
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals'
 import assert from 'node:assert/strict'
@@ -5,30 +6,9 @@ import type { Response } from 'express'
 import { RequestRouter } from '../src/request-router.js'
 import { maxChoiceCriteria } from '../src/request-router.js'
 import { parseCriteriaCap, selectCandidatesOrHandleError } from '../src/routes/request-helpers.js'
-import { LoadManager } from '../src/load-manager.js'
-import { DiscoveryManager } from '../src/discovery-manager.js'
+import { LoadManager, disabledModelsStore } from '../src/routing-state.js'
 import { RequestHistoryManager } from '../src/request-history.js'
 import { createLogger } from '../src/logger.js'
-import { disabledModelsStore } from '../src/disabled-models-store.js'
-import { ModelInfo, ModelProfile, NodeInfo } from '../src/models.js'
-import type { ModelProfileData } from '../src/models.js'
-
-function makeDiscovery(
-  nodes: Record<string, Record<string, ModelProfileData>>,
-): DiscoveryManager {
-  const dm = new DiscoveryManager({ ollamaNodes: [] })
-  for (const [host, models] of Object.entries(nodes)) {
-    const node = new NodeInfo(host, false)
-    node.reachable = true
-    for (const [name, profileData] of Object.entries(models)) {
-      const profile = new ModelProfile(profileData)
-      const info = new ModelInfo(name, 'test', 1e9, profile)
-      node.models.set(name, info)
-    }
-    dm.inventory.set(host, node)
-  }
-  return dm
-}
 
 describe('systemone criteria-cap filtering (learned from upstream 400s)', () => {
   const questions = (n: number) => ({

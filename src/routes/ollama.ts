@@ -3,17 +3,15 @@
 // /api/ps: aggregates running models from all reachable nodes.
 // /api/version: proxied from the first reachable node.
 // /api/pull, /api/delete, /api/copy, /api/create, /api/push: proxied to a single reachable node.
-import { request } from 'undici'
-import type { Dispatcher } from 'undici'
+import { request, type Dispatcher } from 'undici'
 import { pipeline } from 'node:stream/promises'
 import pino from 'pino'
 import type { Application, Request, Response } from 'express'
-import { VIRTUAL_MODELS } from '../request-router.js'
+import { VIRTUAL_MODELS, type RequestRouter } from '../request-router.js'
 import { INFERENCE_TIMEOUT, ROUTER_FALLBACK_TO_AUTO } from '../config.js'
 import type { DiscoveryManager } from '../discovery-manager.js'
 import { resolveModelName, type ModelInfo } from '../models.js'
-import type { RequestRouter } from '../request-router.js'
-import { readJsonBody } from '../read-body.js'
+import { readJsonBody } from './request-helpers.js'
 
 const logger = pino()
 
@@ -238,186 +236,76 @@ export function setupOllamaRoutes(
     return res.json({ version: '0.0.0' })
   })
 
-  // ── /api/embed (current embedding endpoint) ──────────────────────────────────
-  app.post('/api/embed', async (req, res) => {
-    const { body } = await readJsonBody(req)
-    const modelName = body.model as string | undefined
-    if (!modelName) {
-      return res.status(400).json({ error: 'model is required' })
-    }
+  for (const endpoint of ['/api/embed', '/api/embeddings']) {
+    app.post(endpoint, async (req, res) => {
+      const { body } = await readJsonBody(req)
+      const modelName = body.model as string | undefined
+      if (!modelName) {
+        return res.status(400).json({ error: 'model is required' })
+      }
 
-    const abortController = new AbortController()
-    const onClientClose = () => abortController.abort()
-    res.once('close', onClientClose)
+      const abortController = new AbortController()
+      const onClientClose = () => abortController.abort()
+      res.once('close', onClientClose)
 
-    try {
-      const target = findNodeForModel(discoveryManager, modelName)
-      let nodeHost = target?.nodeHost ?? null
-      if (target) body.model = target.resolvedName
+      try {
+        const target = findNodeForModel(discoveryManager, modelName)
+        let nodeHost = target?.nodeHost ?? null
+        if (target) body.model = target.resolvedName
 
-      if (!nodeHost) {
-        if (ROUTER_FALLBACK_TO_AUTO && requestRouter) {
-          const candidates = await requestRouter.selectForEmbeddings(
-            body,
-            abortController.signal,
-          )
-          const best = candidates?.[0]
-          if (best) {
-            nodeHost = best.nodeHost
-            body.model = best.modelName
-            logger.warn(
-              { requestedModel: modelName, fallbackModel: best.modelName, nodeHost },
-              '/api/embed model not found — using fallback',
+        if (!nodeHost) {
+          if (ROUTER_FALLBACK_TO_AUTO && requestRouter) {
+            const candidates = await requestRouter.selectForEmbeddings(
+              body,
+              abortController.signal,
             )
+            const best = candidates?.[0]
+            if (best) {
+              nodeHost = best.nodeHost
+              body.model = best.modelName
+              logger.warn(
+                { requestedModel: modelName, fallbackModel: best.modelName, nodeHost },
+                `${endpoint} model not found — using fallback`,
+              )
+            }
+          }
+          if (!nodeHost) {
+            return res.status(404).json({ error: `model '${modelName}' not found` })
           }
         }
-        if (!nodeHost) {
-          return res.status(404).json({ error: `model '${modelName}' not found` })
+
+        if (abortController.signal.aborted) {
+          return res.status(499).json({ error: 'Request cancelled' })
         }
-      }
 
-      if (abortController.signal.aborted) {
-        return res.status(499).json({ error: 'Request cancelled' })
-      }
-
-      const resp = await request(`${nodeHost}/api/embed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        headersTimeout: 60_000,
-        bodyTimeout: 60_000,
-        signal: abortController.signal,
-      })
-      res.status(resp.statusCode)
-      const data = await resp.body.json()
-      return res.json(data)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.name === 'AbortError' || abortController.signal.aborted) {
-        return res.headersSent ? undefined : res.status(499).json({ error: 'Request cancelled' })
-      }
-      logger.error({ err }, 'POST /api/embed upstream error')
-      return res.headersSent ? undefined : res.status(503).json({ error: 'Upstream error' })
-    } finally {
-      res.off('close', onClientClose)
-    }
-  })
-
-  // ── /api/embeddings (deprecated, single prompt → single vector) ───────────────
-  app.post('/api/embeddings', async (req, res) => {
-    const { body } = await readJsonBody(req)
-    const modelName = body.model as string | undefined
-    if (!modelName) {
-      return res.status(400).json({ error: 'model is required' })
-    }
-
-    const abortController = new AbortController()
-    const onClientClose = () => abortController.abort()
-    res.once('close', onClientClose)
-
-    try {
-      const target = findNodeForModel(discoveryManager, modelName)
-      let nodeHost = target?.nodeHost ?? null
-      if (target) body.model = target.resolvedName
-
-      if (!nodeHost) {
-        if (ROUTER_FALLBACK_TO_AUTO && requestRouter) {
-          const candidates = await requestRouter.selectForEmbeddings(
-            body,
-            abortController.signal,
-          )
-          const best = candidates?.[0]
-          if (best) {
-            nodeHost = best.nodeHost
-            body.model = best.modelName
-            logger.warn(
-              { requestedModel: modelName, fallbackModel: best.modelName, nodeHost },
-              '/api/embeddings model not found — using fallback',
-            )
-          }
+        const resp = await request(`${nodeHost}${endpoint}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          headersTimeout: 60_000,
+          bodyTimeout: 60_000,
+          signal: abortController.signal,
+        })
+        res.status(resp.statusCode)
+        const data = await resp.body.json()
+        return res.json(data)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.name === 'AbortError' || abortController.signal.aborted) {
+          return res.headersSent ? undefined : res.status(499).json({ error: 'Request cancelled' })
         }
-        if (!nodeHost) {
-          return res.status(404).json({ error: `model '${modelName}' not found` })
-        }
+        logger.error({ err }, `POST ${endpoint} upstream error`)
+        return res.headersSent ? undefined : res.status(503).json({ error: 'Upstream error' })
+      } finally {
+        res.off('close', onClientClose)
       }
+    })
+  }
 
-      if (abortController.signal.aborted) {
-        return res.status(499).json({ error: 'Request cancelled' })
-      }
-
-      const resp = await request(`${nodeHost}/api/embeddings`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        headersTimeout: 60_000,
-        bodyTimeout: 60_000,
-        signal: abortController.signal,
-      })
-      res.status(resp.statusCode)
-      const data = await resp.body.json()
-      return res.json(data)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.name === 'AbortError' || abortController.signal.aborted) {
-        return res.headersSent ? undefined : res.status(499).json({ error: 'Request cancelled' })
-      }
-      logger.error({ err }, 'POST /api/embeddings upstream error')
-      return res.headersSent ? undefined : res.status(503).json({ error: 'Upstream error' })
-    } finally {
-      res.off('close', onClientClose)
-    }
-  })
-
-  // ── Model management — proxied to first reachable node ────────────────────────
-
-  app.post('/api/pull', async (req, res) => {
-    await proxyStreamingToNode(
-      req,
-      res,
-      discoveryManager,
-      '/api/pull',
-      'POST /api/pull',
-    )
-  })
-
-  app.post('/api/push', async (req, res) => {
-    await proxyStreamingToNode(
-      req,
-      res,
-      discoveryManager,
-      '/api/push',
-      'POST /api/push',
-    )
-  })
-
-  app.post('/api/create', async (req, res) => {
-    await proxyStreamingToNode(
-      req,
-      res,
-      discoveryManager,
-      '/api/create',
-      'POST /api/create',
-    )
-  })
-
-  app.post('/api/copy', async (req, res) => {
-    await proxyJsonToNode(
-      req,
-      res,
-      discoveryManager,
-      '/api/copy',
-      'POST /api/copy',
-    )
-  })
-
-  app.delete('/api/delete', async (req, res) => {
-    await proxyJsonToNode(
-      req,
-      res,
-      discoveryManager,
-      '/api/delete',
-      'DELETE /api/delete',
-      'DELETE',
-    )
-  })
+  for (const endpoint of ['/api/pull', '/api/push', '/api/create']) {
+    app.post(endpoint, (req, res) => proxyModelRequest(req, res, discoveryManager, endpoint, INFERENCE_TIMEOUT))
+  }
+  app.post('/api/copy', (req, res) => proxyModelRequest(req, res, discoveryManager, '/api/copy', 30_000))
+  app.delete('/api/delete', (req, res) => proxyModelRequest(req, res, discoveryManager, '/api/delete', 30_000))
 
   app.head('/api/blobs/:digest', async (req, res) => {
     const nodeHost = firstReachableNode(discoveryManager)
@@ -484,69 +372,33 @@ function findNodeForModel(
   return null
 }
 
-async function proxyStreamingToNode(
+async function proxyModelRequest(
   req: Request,
   res: Response,
   discoveryManager: DiscoveryManager,
   endpoint: string,
-  logLabel: string,
+  timeout: number,
 ): Promise<void> {
   const { body } = await readJsonBody(req)
-  const nodeHost = firstReachableNode(discoveryManager)
-  if (!nodeHost) {
+  const host = firstReachableNode(discoveryManager)
+  if (!host) {
     res.status(503).json({ error: 'No reachable nodes' })
     return
   }
   try {
-    const upstream = await request(`${nodeHost}${endpoint}`, {
-      method: 'POST',
+    const upstream = await request(`${host}${endpoint}`, {
+      method: req.method as Dispatcher.HttpMethod,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      headersTimeout: INFERENCE_TIMEOUT,
-      bodyTimeout: INFERENCE_TIMEOUT,
+      headersTimeout: timeout,
+      bodyTimeout: timeout,
     })
     res.status(upstream.statusCode)
-    if (upstream.headers['content-type']) {
-      res.setHeader('content-type', upstream.headers['content-type'] as string)
-    }
+    const contentType = upstream.headers['content-type']
+    if (contentType) res.setHeader('content-type', contentType)
     await pipeline(upstream.body, res)
   } catch (err) {
-    logger.error({ err }, `${logLabel} upstream error`)
-    if (!res.headersSent) res.status(503).json({ error: 'Upstream error' })
-  }
-}
-
-async function proxyJsonToNode(
-  req: Request,
-  res: Response,
-  discoveryManager: DiscoveryManager,
-  endpoint: string,
-  logLabel: string,
-  method: Dispatcher.HttpMethod = 'POST',
-): Promise<void> {
-  const { body } = await readJsonBody(req)
-  const nodeHost = firstReachableNode(discoveryManager)
-  if (!nodeHost) {
-    res.status(503).json({ error: 'No reachable nodes' })
-    return
-  }
-  try {
-    const upstream = await request(`${nodeHost}${endpoint}`, {
-      method,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      headersTimeout: 30_000,
-      bodyTimeout: 30_000,
-    })
-    res.status(upstream.statusCode)
-    if (upstream.statusCode === 200) {
-      const data = await upstream.body.json()
-      res.json(data)
-    } else {
-      res.end()
-    }
-  } catch (err) {
-    logger.error({ err }, `${logLabel} upstream error`)
+    logger.error({ err }, `${req.method} ${endpoint} upstream error`)
     if (!res.headersSent) res.status(503).json({ error: 'Upstream error' })
   }
 }

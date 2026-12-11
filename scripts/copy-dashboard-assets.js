@@ -1,28 +1,10 @@
-#!/usr/bin/env node
-// scripts/copy-dashboard-assets.js
-// Deterministically copies all static dashboard assets to dist/.
-// Called as part of the build pipeline; has no external dependencies.
-
 import { cpSync, mkdirSync } from 'node:fs'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const ROOT = join(__dirname, '..')
-const SRC = join(ROOT, 'src', 'dashboard')
-const DEST = join(ROOT, 'dist', 'src', 'dashboard')
+const source = join(import.meta.dirname, '../src/dashboard')
+const dest = join(import.meta.dirname, '../dist/src/dashboard')
+mkdirSync(dest, { recursive: true })
 
-mkdirSync(DEST, { recursive: true })
-
-const files = ['index.html', 'styles.css', 'favicon.svg', 'logo.svg']
-for (const file of files) {
-  cpSync(join(SRC, file), join(DEST, file))
+for (const name of ['index.html', 'styles', 'favicon.svg', 'logo.svg', 'vendor']) {
+  cpSync(join(source, name), join(dest, name), { recursive: true })
 }
-
-// styles/ sub-directory
-cpSync(join(SRC, 'styles'), join(DEST, 'styles'), { recursive: true })
-
-// vendor/ sub-directory (microlighter: highlighter + themes + on-demand grammars)
-cpSync(join(SRC, 'vendor'), join(DEST, 'vendor'), { recursive: true })
-
-console.log('Dashboard assets copied to dist/src/dashboard/')

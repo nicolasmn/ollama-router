@@ -25,7 +25,7 @@ MUTATIONS = [
      'if (modelInfo.profile.supportsDecision) continue\n        if (!seen.has(modelName)) {',
      'route-history-lifecycle', 'lists pulled decision models'),
     ('metrics-store', '        (m.totalRequests || 0) === 0 &&\n', '',
-     'metrics-store', 'nonzero request count'),
+     'discovery-manager', 'nonzero request count'),
 ]
 
 
@@ -74,7 +74,7 @@ def check(work):
     for snippet, expected in [
         ('export const tag: string = "test"', set()),
         ('export const tag: any = "test"', {'@typescript-eslint/no-explicit-any'}),
-        ('import "./routes/chat.js"', {'no-restricted-imports'}),
+        ('import "./routes/inference.js"', {'no-restricted-imports'}),
     ]:
         lint = subprocess.run(['node', 'node_modules/eslint/bin/eslint.js', '--stdin',
                                '--stdin-filename', 'src/request-router.ts', '-f', 'json'],

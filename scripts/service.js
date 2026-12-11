@@ -163,7 +163,7 @@ function deployFiles() {
   mkdirSync(`${INSTALL_DIR}/dist/src`, { recursive: true })
   mkdirSync(DATA_DIR, { recursive: true })
 
-  // 3. Sync compiled JS output (tsc + esbuild write to dist/)
+  // 3. Sync the complete build, including dashboard assets
   run('rsync', [
     '-a',
     '--delete',
@@ -171,18 +171,7 @@ function deployFiles() {
     `${INSTALL_DIR}/dist/`,
   ])
 
-  // 4. Sync dashboard static assets (HTML/CSS — not compiled by tsc/esbuild).
-  //    The JS bundle is already in dist/ from the build step above.
-  //    Only HTML, CSS, and non-JS assets need to be copied here.
-  run('rsync', [
-    '-a',
-    '--delete',
-    '--exclude=*.js',
-    `${SOURCE_DIR}/src/dashboard/`,
-    `${INSTALL_DIR}/dist/src/dashboard/`,
-  ])
-
-  // 5. Install production-only dependencies
+  // 4. Install production-only dependencies
   run('cp', [`${SOURCE_DIR}/package.json`, `${INSTALL_DIR}/package.json`])
   run('cp', [
     `${SOURCE_DIR}/package-lock.json`,
@@ -190,7 +179,7 @@ function deployFiles() {
   ])
   run('npm', ['ci', '--omit=dev', '--prefix', INSTALL_DIR])
 
-  // 6. Fix ownership
+  // 5. Fix ownership
   run('chown', ['-R', `${APP_USER}:${APP_USER}`, INSTALL_DIR, DATA_DIR])
 }
 
