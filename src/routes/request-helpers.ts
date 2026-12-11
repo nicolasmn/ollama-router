@@ -3,6 +3,7 @@ import { request } from 'undici'
 import { pipeline } from 'node:stream/promises'
 import { Transform } from 'node:stream'
 import type { Response } from 'express'
+import type { RouterSettingsStore } from '../router-settings.js'
 import { INFERENCE_TIMEOUT } from '../config.js'
 import { createLogger } from '../logger.js'
 import type { DiscoveryManager } from '../discovery-manager.js'
@@ -427,12 +428,17 @@ function buildHeaders(apiKey: string): Record<string, string> {
   return headers
 }
 
+export function inferenceTimeout(res: Response): number {
+  const settings: RouterSettingsStore | undefined = res.app?.locals.routerSettings
+  return settings?.values.inferenceTimeout ?? INFERENCE_TIMEOUT
+}
+
 export async function forwardRequest(
   baseUrl: string,
   modelName: string,
   reqBody: Record<string, unknown>,
   endpoint: string,
-  options: { signal?: AbortSignal; apiKey?: string; rawBody?: Buffer | null } = {},
+  options: { signal?: AbortSignal; apiKey?: string; rawBody?: Buffer | null; timeout?: number } = {},
 ): Promise<unknown> {
   const useRaw = options.rawBody != null && canForwardRaw(reqBody, modelName, endpoint)
   const bodyPayload = useRaw
@@ -443,8 +449,8 @@ export async function forwardRequest(
     method: 'POST',
     headers: buildHeaders(options.apiKey ?? ''),
     body: bodyPayload,
-    headersTimeout: INFERENCE_TIMEOUT,
-    bodyTimeout: INFERENCE_TIMEOUT,
+    headersTimeout: options.timeout ?? INFERENCE_TIMEOUT,
+    bodyTimeout: options.timeout ?? INFERENCE_TIMEOUT,
     signal: options.signal,
   })
   if (resp.statusCode === 503) throw new Error('Node busy')
@@ -622,8 +628,8 @@ export async function handleStreamingRequest(
         method: 'POST',
         headers: buildHeaders(apiKey),
         body: bodyPayload,
-        headersTimeout: INFERENCE_TIMEOUT,
-        bodyTimeout: INFERENCE_TIMEOUT,
+        headersTimeout: inferenceTimeout(res),
+        bodyTimeout: inferenceTimeout(res),
         signal: abortController.signal,
       })
 
@@ -807,13 +813,13 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
     try {
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'waiting', attemptReason: index === 0 ? 'first_try' : 'fallback_error' })
 
-      let result = await forwardRequest(nodeHost, modelName, reqBody, endpoint, { signal, apiKey, rawBody })
+      let result = await forwardRequest(nodeHost, modelName, reqBody, endpoint, { signal, apiKey, rawBody, timeout: inferenceTimeout(res) })
       let modelLoadMs = extractLoadDurationMs(result)
 
       if (isLoadOnlyResponse(result)) {
         logger.info({ requestId, nodeHost, modelName }, 'Load-only response, retrying')
         requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'waiting', attemptReason: 'load_retry' })
-        result = await forwardRequest(nodeHost, modelName, reqBody, endpoint, { signal, apiKey })
+        result = await forwardRequest(nodeHost, modelName, reqBody, endpoint, { signal, apiKey, timeout: inferenceTimeout(res) })
         modelLoadMs = extractLoadDurationMs(result) || modelLoadMs
       }
 

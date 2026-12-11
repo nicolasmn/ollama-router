@@ -13,10 +13,17 @@ import { disabledModelsStore } from '../disabled-models-store.js'
 import { cloudUsageStore } from '../cloud-usage.js'
 import { readJsonBody } from '../read-body.js'
 import { createLogger } from '../logger.js'
+import { RouterSettingsStore, InvalidSetting } from '../router-settings.js'
 
 const logger = createLogger('admin')
 
+export interface DashboardSettingsDeps {
+  store: RouterSettingsStore
+  installation: { port: number; configuredNodes: number; cloudConfigured: boolean }
+}
+
 export interface AdminRouterDeps {
+  settings?: DashboardSettingsDeps
   discoveryManager: DiscoveryManager
   loadManager: LoadManager
   requestHistoryManager: RequestHistoryManager
@@ -32,8 +39,10 @@ function isDashboardClient(req: { headers: IncomingHttpHeaders }, secret: string
     const idx = part.indexOf('=')
     if (idx > 0 && part.slice(0, idx).trim() === 'dashboard_token') sent = part.slice(idx + 1).trim()
   }
-  if (!sent || sent.length !== secret.length) return false
-  return timingSafeEqual(Buffer.from(sent, 'utf8'), Buffer.from(secret, 'utf8'))
+  if (!sent) return false
+  const actual = Buffer.from(sent)
+  const expected = Buffer.from(secret)
+  return actual.length === expected.length && timingSafeEqual(actual, expected)
 }
 
 export function createAdminRouter({
@@ -41,9 +50,39 @@ export function createAdminRouter({
   loadManager,
   requestHistoryManager,
   dashboardSecret,
+  settings,
 }: AdminRouterDeps): Router {
   const r = express.Router()
 
+  if (settings) {
+    const { store, installation } = settings
+    r.use('/settings', (req, res, next) => {
+      res.set('Cache-Control', 'no-store')
+      if (!isDashboardClient(req, dashboardSecret)) {
+        res.status(403).json({ error: 'Forbidden' })
+        return
+      }
+      next()
+    })
+    const snapshot = () => ({ values: store.values, defaults: store.defaults, installation })
+    r.get('/settings', (_req, res) => { res.json(snapshot()) })
+    r.patch('/settings', express.json({ limit: '4kb' }), (req, res) => {
+      if (!req.is('application/json') || !req.body || !Object.keys(req.body).length) {
+        res.status(400).json({ error: 'Expected one or more settings in a JSON object.' })
+        return
+      }
+      try {
+        store.update(req.body)
+        res.json(snapshot())
+      } catch (err) {
+        if (err instanceof InvalidSetting) res.status(400).json({ error: err.message })
+        else {
+          logger.error({ err }, 'Could not save router settings')
+          res.status(500).json({ error: 'Could not write the router settings file.' })
+        }
+      }
+    })
+  }
   r.get('/health', (_req, res) => {
     const reachableNodes = discoveryManager.getReachableNodeCount()
     const status = reachableNodes > 0 ? 'ok' : 'degraded'

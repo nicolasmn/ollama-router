@@ -29,31 +29,6 @@ const BASE_NODES = {
   },
 }
 
-/**
- * Enable fallback-to-auto on a router instance without touching the module-level
- * ROUTER_FALLBACK_TO_AUTO const (which is frozen at import time in ESM Jest).
- * We replace _selectCandidates with a wrapper that catches MODEL_NOT_FOUND and
- * re-routes through _selectVirtual('auto', ...) — exactly what the real impl does
- * when ROUTER_FALLBACK_TO_AUTO=true.
- */
-function enableFallback(router: RequestRouter): void {
-  const original = (router as any)._selectCandidates.bind(router)
-  ;(router as any)._selectCandidates = function (
-    model: string,
-    analysis: unknown,
-    reqBody: Record<string, unknown>,
-  ) {
-    try {
-      return original(model, analysis, reqBody)
-    } catch (err: any) {
-      if (err?.code === 'MODEL_NOT_FOUND') {
-        return (router as any)._selectVirtual('auto', analysis, Boolean(reqBody?.stream))
-      }
-      throw err
-    }
-  }
-}
-
 describe('Unknown model — cancel and fallback', () => {
   let loadManager: LoadManager
 
@@ -122,7 +97,7 @@ describe('Unknown model — cancel and fallback', () => {
   describe('MODEL_NOT_FOUND — fallback enabled', () => {
     it('returns auto candidate instead of throwing for unknown chat model', async () => {
       const router = new RequestRouter(makeDiscovery(BASE_NODES), loadManager)
-      enableFallback(router)
+      router.setFallbackToAuto(true)
 
       const result = await router.selectForChat(
         { model: 'ghost-model:7b', messages: [{ role: 'user', content: 'hi' }] },
@@ -131,11 +106,15 @@ describe('Unknown model — cancel and fallback', () => {
       const candidates = result ?? []
       expect(candidates.length).toBeGreaterThan(0)
       for (const c of candidates) expect(c.modelName).not.toBe('ghost-model:7b')
+
+      router.setFallbackToAuto(false)
+      await expect(router.selectForChat({ model: 'ghost-model:7b', messages: [{ role: 'user', content: 'hi' }] }))
+        .rejects.toMatchObject({ statusCode: 404 })
     })
 
     it('returns embedding candidate for unknown embed model', async () => {
       const router = new RequestRouter(makeDiscovery(BASE_NODES), loadManager)
-      enableFallback(router)
+      router.setFallbackToAuto(true)
 
       const result = await router.selectForEmbeddings(
         { model: 'ghost-embed:latest', input: 'hello' },
@@ -151,7 +130,7 @@ describe('Unknown model — cancel and fallback', () => {
 
     it('returns null (not throw) when fallback pool is empty', async () => {
       const router = new RequestRouter(makeDiscovery({ 'http://empty:11434': {} }), loadManager)
-      enableFallback(router)
+      router.setFallbackToAuto(true)
 
       const result = await router.selectForChat(
         { model: 'ghost-model:7b', messages: [{ role: 'user', content: 'hi' }] },

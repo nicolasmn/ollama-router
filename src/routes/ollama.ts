@@ -9,7 +9,7 @@ import { pipeline } from 'node:stream/promises'
 import pino from 'pino'
 import type { Application, Request, Response } from 'express'
 import { VIRTUAL_MODELS } from '../request-router.js'
-import { INFERENCE_TIMEOUT, ROUTER_FALLBACK_TO_AUTO } from '../config.js'
+import { inferenceTimeout } from './request-helpers.js'
 import type { DiscoveryManager } from '../discovery-manager.js'
 import { resolveModelName, type ModelInfo } from '../models.js'
 import type { RequestRouter } from '../request-router.js'
@@ -256,7 +256,7 @@ export function setupOllamaRoutes(
       if (target) body.model = target.resolvedName
 
       if (!nodeHost) {
-        if (ROUTER_FALLBACK_TO_AUTO && requestRouter) {
+        if (requestRouter?.fallbackToAuto) {
           const candidates = await requestRouter.selectForEmbeddings(
             body,
             abortController.signal,
@@ -284,8 +284,8 @@ export function setupOllamaRoutes(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        headersTimeout: 60_000,
-        bodyTimeout: 60_000,
+        headersTimeout: inferenceTimeout(res),
+        bodyTimeout: inferenceTimeout(res),
         signal: abortController.signal,
       })
       res.status(resp.statusCode)
@@ -320,7 +320,7 @@ export function setupOllamaRoutes(
       if (target) body.model = target.resolvedName
 
       if (!nodeHost) {
-        if (ROUTER_FALLBACK_TO_AUTO && requestRouter) {
+        if (requestRouter?.fallbackToAuto) {
           const candidates = await requestRouter.selectForEmbeddings(
             body,
             abortController.signal,
@@ -348,8 +348,8 @@ export function setupOllamaRoutes(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        headersTimeout: 60_000,
-        bodyTimeout: 60_000,
+        headersTimeout: inferenceTimeout(res),
+        bodyTimeout: inferenceTimeout(res),
         signal: abortController.signal,
       })
       res.status(resp.statusCode)
@@ -502,8 +502,8 @@ async function proxyStreamingToNode(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      headersTimeout: INFERENCE_TIMEOUT,
-      bodyTimeout: INFERENCE_TIMEOUT,
+      headersTimeout: inferenceTimeout(res),
+      bodyTimeout: inferenceTimeout(res),
     })
     res.status(upstream.statusCode)
     if (upstream.headers['content-type']) {

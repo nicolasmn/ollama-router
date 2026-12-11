@@ -1,4 +1,4 @@
-import { describe, it, expect } from '@jest/globals'
+import { describe, it, expect, jest } from '@jest/globals'
 import { DiscoveryManager } from '../src/discovery-manager.js'
 import { NodeInfo } from '../src/models.js'
 
@@ -71,6 +71,30 @@ describe('DiscoveryManager.buildModelProfile', () => {
   it('leaves thinking undefined when upstream omits it', () => {
     const profile = dm.buildModelProfile({ capabilities: ['thinking'] })
     expect(profile.thinking).toBeUndefined()
+  })
+})
+
+describe('live discovery settings', () => {
+  it('reschedules probes and starts and stops automatic scans', async () => {
+    jest.useFakeTimers()
+    const discovery = new DiscoveryManager()
+    const probe = jest.spyOn(discovery, 'performProbe').mockResolvedValue(undefined)
+    const scan = jest.spyOn(discovery, 'discoverNetworkNodes').mockResolvedValue(undefined)
+    const settings = { autoDiscover: true, discoveryInterval: 1000, networkScanInterval: 2000, networkScanIntervalActive: 5000 }
+    try {
+      discovery.startPeriodicProbe()
+      discovery.configureDiscovery(settings)
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(probe).toHaveBeenCalledTimes(2)
+      expect(scan).toHaveBeenCalledTimes(1)
+      discovery.configureDiscovery({ ...settings, autoDiscover: false })
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(probe).toHaveBeenCalledTimes(4)
+      expect(scan).toHaveBeenCalledTimes(1)
+    } finally {
+      discovery.stopPeriodicProbe()
+      jest.useRealTimers()
+    }
   })
 })
 

@@ -4,17 +4,21 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import { createLogger } from './logger.js'
-import { DiscoveryManager } from './discovery-manager.js'
+import { DiscoveryManager, DEFAULT_SCAN_INTERVAL_ACTIVE } from './discovery-manager.js'
 import { LoadManager } from './load-manager.js'
 import { RequestHistoryManager } from './request-history.js'
 import { RequestRouter } from './request-router.js'
 import { WsManager } from './ws-manager.js'
+import { RouterSettingsStore } from './router-settings.js'
 import { createRoutes } from './routes/index.js'
 import {
   OLLAMA_CLOUD_URL,
   OLLAMA_CLOUD_API_KEY,
   DISABLED_MODELS_FILE,
   OLLAMA_NODE_MEMORY_GB,
+  INFERENCE_TIMEOUT,
+  ROUTER_FALLBACK_TO_AUTO,
+  METRICS_FILE,
 } from './config.js'
 import { disabledModelsStore } from './disabled-models-store.js'
 import { cloudUsageStore } from './cloud-usage.js'
@@ -29,6 +33,7 @@ export interface AppConfig {
   autoDiscover: boolean
   networkScanInterval: number
   metricsFile?: string | null
+  settingsFile?: string
 }
 
 export interface AppManagers {
@@ -115,6 +120,19 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
 
   const requestRouter = new RequestRouter(discoveryManager, loadManager)
   const requestHistoryManager = new RequestHistoryManager()
+  const settings = new RouterSettingsStore({
+    maxConcurrentPerNode: config.maxConcurrentPerNode,
+    fallbackToAuto: ROUTER_FALLBACK_TO_AUTO,
+    inferenceTimeout: INFERENCE_TIMEOUT,
+    discoveryInterval: config.discoveryInterval,
+    autoDiscover: config.autoDiscover,
+    networkScanInterval: config.networkScanInterval,
+    networkScanIntervalActive: DEFAULT_SCAN_INTERVAL_ACTIVE,
+  }, config.settingsFile ?? join(dirname(config.metricsFile || METRICS_FILE), 'router-settings.json'), (values) => {
+    loadManager.setMaxConcurrentPerNode(values.maxConcurrentPerNode)
+    discoveryManager.configureDiscovery(values)
+    requestRouter.setFallbackToAuto(values.fallbackToAuto)
+  })
 
   // Run discovery in the background so the HTTP server can start immediately.
   // startPeriodicProbe() is chained to run after initialize() completes.
@@ -160,12 +178,11 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
   // buffered by a global middleware before the router can check its cache.
   const __filename = fileURLToPath(import.meta.url)
   const __dirname = dirname(__filename)
-  app.use('/dashboard-assets', express.static(join(__dirname, 'dashboard')))
-  // In dev (tsx), __dirname resolves to src/ which has no bundle; also serve dist/src/dashboard/
-  app.use(
-    '/dashboard-assets',
-    express.static(join(__dirname, '../dist/src/dashboard')),
-  )
+  const dashboardAssets = express.Router()
+  // The dev watcher writes the bundle to dist; use the checked-in copy as a fallback.
+  dashboardAssets.get('/dashboard-bundle.js', express.static(join(__dirname, '../dist/src/dashboard')))
+  dashboardAssets.use(express.static(join(__dirname, 'dashboard')))
+  app.use('/dashboard-assets', dashboardAssets)
 
   createRoutes(
     app,
@@ -173,6 +190,14 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
     loadManager,
     requestRouter,
     requestHistoryManager,
+    {
+      store: settings,
+      installation: {
+        port: config.port,
+        configuredNodes: config.ollamaNodes.length,
+        cloudConfigured: discoveryManager.getCloudInfo().configured,
+      },
+    },
   )
 
   const server = http.createServer(app)

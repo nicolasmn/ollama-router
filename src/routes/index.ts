@@ -16,7 +16,7 @@ const DASHBOARD_HTML = readFileSync(
 )
 
 import { createModelsRouter } from './models.js'
-import { createAdminRouter } from './admin.js'
+import { createAdminRouter, type DashboardSettingsDeps } from './admin.js'
 import { setupChatRoutes } from './chat.js'
 import { setupEmbeddingsRoutes } from './embeddings.js'
 import { setupResponsesRoutes } from './responses.js'
@@ -39,7 +39,10 @@ export function createRoutes(
   loadManager: LoadManager,
   requestRouter: RequestRouter,
   requestHistoryManager: RequestHistoryManager,
+  settings?: DashboardSettingsDeps,
 ): void {
+  if (settings) app.locals.routerSettings = settings.store
+
   // Per-process secret gating the privacy-sensitive request detail endpoint.
   // Handed to browsers as an HttpOnly SameSite=Strict cookie with the
   // dashboard page; same-origin fetches include it automatically.
@@ -67,7 +70,7 @@ export function createRoutes(
   setupResponsesRoutes(app, discoveryManager, loadManager, requestRouter, requestHistoryManager)
   setupMessagesRoutes(app, discoveryManager, loadManager, requestRouter, requestHistoryManager)
   setupOllamaInferenceRoutes(app, discoveryManager, loadManager, requestRouter, requestHistoryManager)
-  setupOllamaRoutes(app, discoveryManager)
+  setupOllamaRoutes(app, discoveryManager, requestRouter)
   setupSystemoneRoutes(app, discoveryManager, loadManager, requestRouter, requestHistoryManager)
   setupAudioRoutes(app, discoveryManager, loadManager, requestRouter, requestHistoryManager)
   app.use(
@@ -77,6 +80,7 @@ export function createRoutes(
       loadManager,
       requestHistoryManager,
       dashboardSecret,
+      settings,
     }),
   )
 }

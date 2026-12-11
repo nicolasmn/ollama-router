@@ -165,6 +165,7 @@ export type SelectionOptions =
 export class RequestRouter {
   readonly discovery: DiscoveryManager
   readonly load: LoadManager
+  private _fallbackToAuto = ROUTER_FALLBACK_TO_AUTO
   private readonly analyzer: RequestAnalyzer
   readonly #routingCache = new Map<string, { candidates: RoutingCandidate[]; cachedAt: number }>()
   /** Conversation-fast-path cache keyed by conversation_id (+ cheap signals),
@@ -175,6 +176,15 @@ export class RequestRouter {
     this.discovery = discoveryManager
     this.load = loadManager
     this.analyzer = new RequestAnalyzer()
+  }
+
+  get fallbackToAuto(): boolean { return this._fallbackToAuto }
+
+  setFallbackToAuto(enabled: boolean): void {
+    if (enabled === this._fallbackToAuto) return
+    this._fallbackToAuto = enabled
+    this.#routingCache.clear()
+    this.#conversationCache.clear()
   }
 
   analyzeRequest(
@@ -758,7 +768,7 @@ export class RequestRouter {
       return this._selectConcrete(model, options)
     } catch (err) {
       const routerErr = err as RouterError
-      if (routerErr.code === 'MODEL_NOT_FOUND' && ROUTER_FALLBACK_TO_AUTO) {
+      if (routerErr.code === 'MODEL_NOT_FOUND' && this.fallbackToAuto) {
         logger.warn(
           { model },
           'Model not found — falling back to auto routing',

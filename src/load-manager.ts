@@ -42,6 +42,10 @@ export class LoadManager {
     return this.maxConcurrentPerNode
   }
 
+  setMaxConcurrentPerNode(limit: number): void {
+    this.maxConcurrentPerNode = limit
+  }
+
   getUtilization(nodeHost: string): number {
     if (this.unlimitedNodes.has(nodeHost)) return 0
     const max = this.maxConcurrentPerNode

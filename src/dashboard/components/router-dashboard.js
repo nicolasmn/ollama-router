@@ -1,13 +1,26 @@
-import { LitElement, html } from 'lit'
+import { LitElement, html, nothing } from 'lit'
+import { repeat } from 'lit/directives/repeat.js'
 
 import './dashboard-summary.js'
 import './node-card.js'
 import './unified-request-drawer.js'
 import './request-panel.js'
+import './dashboard-navigation.js'
+import { readPreferences, preferencesKey } from './dashboard-preferences.js'
 import { summarizePayload } from './dashboard-utils.js'
+
+const connectionLabels = {
+  connected: 'Live',
+  reconnecting: 'Reconnecting…',
+  disconnected: 'Error',
+  connecting: 'Connecting…',
+}
 
 export class RouterDashboard extends LitElement {
   static properties = {
+    settingsSection: { state: true },
+    dirtySettingsSections: { state: true },
+    preferences: { state: true },
     wsState: { state: true },
     payload: { state: true },
     selectedRequestId: { state: true },
@@ -20,6 +33,22 @@ export class RouterDashboard extends LitElement {
 
   constructor() {
     super()
+    this.dirtySettingsSections = []
+    this.preferences = readPreferences()
+    this._navigate = () => {
+      const [view, section = 'routing'] = location.hash.split('/')
+      const openSettings = view === '#settings'
+      if (openSettings && this.settingsSection == null) {
+        this.closeDrawer()
+        this.querySelector('settings-view')?.load()
+      }
+      this.settingsSection = openSettings ? section : null
+      if (openSettings) this._visitedSettings = true
+      document.title = `Ollama Router · ${openSettings ? 'Settings' : 'Dashboard'}`
+    }
+    this._syncPreferences = event => {
+      if (event.key === preferencesKey || event.key === null) this.preferences = readPreferences()
+    }
     this.wsState = 'connecting'
     this.payload = { timestamp: 0, nodes: {}, requests: [], scan: {}, cloudUsage: null }
     this.selectedRequestId = null
@@ -46,6 +75,9 @@ export class RouterDashboard extends LitElement {
 
   connectedCallback() {
     super.connectedCallback()
+    this._navigate()
+    globalThis.addEventListener('hashchange', this._navigate)
+    globalThis.addEventListener('storage', this._syncPreferences)
     this.connect()
     // Listen for force-model-set from node-card children (bubbled)
     this.addEventListener('force-model-set', (e) => {
@@ -58,6 +90,8 @@ export class RouterDashboard extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback()
+    globalThis.removeEventListener('hashchange', this._navigate)
+    globalThis.removeEventListener('storage', this._syncPreferences)
     if (this.retryTimer) clearTimeout(this.retryTimer)
     if (this.ws) this.ws.close()
   }
@@ -110,6 +144,7 @@ export class RouterDashboard extends LitElement {
 
   get scanStatus() {
     const scan = this.payload.scan || {}
+    if (!Number.isFinite(scan.lastScanAgo)) return 'Last scan unavailable'
     if (scan.lastScanAgo === -1) return 'Never scanned'
     return `Scanned ${this._formatTime(scan.lastScanAgo)} ago`
   }
@@ -195,7 +230,7 @@ export class RouterDashboard extends LitElement {
     }
   }
 
-  async onRescanClick() {
+  onRescanClick = async () => {
     if (this.scanInProgress) return
     this.scanInProgress = true
     this.rescanMessage = ''
@@ -260,7 +295,24 @@ export class RouterDashboard extends LitElement {
     `
   }
 
+  renderScanControls() {
+    return html`
+      <div class="scan-status">
+        <span class="scan-text">${this.scanStatus}</span>
+        <button type="button" class="rescan-btn ${this.scanInProgress ? 'scanning' : ''}"
+          @click=${this.onRescanClick} ?disabled=${this.scanInProgress}
+          title="Trigger immediate network scan">
+          <span class="rescan-icon" aria-hidden="true">↻</span>
+          <span class="rescan-label">${this.scanInProgress ? 'Scanning...' : 'Rescan'}</span>
+        </button>
+        ${this.rescanMessage ? html`<span class="rescan-message">${this.rescanMessage}</span>` : nothing}
+      </div>`
+  }
+
   render() {
+    const connectionLabel = connectionLabels[this.wsState]
+    const settingsOpen = this.settingsSection != null
+    const visibleNodes = this.preferences.showOfflineNodes ? this.nodes : this.nodes.filter(node => node.reachable)
     const summary = this.summary
     const cloudUsage = this.payload.cloudUsage ?? null
 
@@ -274,56 +326,36 @@ export class RouterDashboard extends LitElement {
             width="32"
             height="32"
           />
-          <h1>Ollama Router <span>/ Dashboard</span></h1>
+          <h1>Ollama Router</h1>
         </div>
-        <div class="header-controls">
-          <div class="scan-status">
-            <span class="scan-text">${this.scanStatus}</span>
-            <button
-              class="rescan-btn ${this.scanInProgress ? 'scanning' : ''}"
-              @click=${this.onRescanClick}
-              ?disabled=${this.scanInProgress}
-              title="Trigger immediate network scan"
-            >
-              <span class="rescan-icon" aria-hidden="true">↻</span>
-              <span class="rescan-label"
-                >${this.scanInProgress ? 'Scanning...' : 'Rescan'}</span
-              >
-            </button>
-            ${this.rescanMessage
-              ? html`<span class="rescan-message">${this.rescanMessage}</span>`
-              : ''}
-          </div>
-          <div class="ws-status">
-            <div class="dot ${this.wsState}"></div>
-            <span>
-              ${this.wsState === 'connected'
-                ? 'Live'
-                : this.wsState === 'reconnecting'
-                  ? 'Reconnecting…'
-                  : this.wsState === 'disconnected'
-                    ? 'Error'
-                    : 'Connecting…'}
-            </span>
-          </div>
+        <dashboard-navigation
+          .section=${this.settingsSection}
+          .dirtySections=${this.dirtySettingsSections}
+          .scanControls=${this.renderScanControls()}
+        ></dashboard-navigation>
+        <div class="ws-status" role="status" aria-label="Connection status" title=${connectionLabel}>
+          <span class="dot ${this.wsState}" aria-hidden="true"></span>
+          <span class="ws-status-label">${connectionLabel}</span>
         </div>
       </header>
 
-      <main>
+      <main ?hidden=${settingsOpen}>
         ${this._renderForceOverrideBanner()}
 
         <dashboard-summary .summary=${summary}></dashboard-summary>
 
         <request-panel
           .requests=${this.requests}
+          .pageSize=${this.preferences.requestsPerPage}
+          .showPreviews=${this.preferences.showRequestPreviews}
           .selectedRequestId=${this.selectedRequestId}
           .drawerOpen=${this.drawerOpen}
           @request-selected=${this.handleRequestSelected}
         ></request-panel>
 
         <div class="nodes">
-          ${this.nodes.length
-            ? this.nodes.map(
+          ${visibleNodes.length
+            ? repeat(visibleNodes, node => node.host,
                 (node) =>
                   html`<node-card
                     .node=${node}
@@ -331,7 +363,7 @@ export class RouterDashboard extends LitElement {
                     .cloudUsage=${node.cloud ? cloudUsage : null}
                   ></node-card>`,
               )
-            : html`<div class="empty">No nodes configured.</div>`}
+            : html`<div class="empty">${this.nodes.length ? 'Offline nodes are hidden by your display preferences.' : 'No nodes configured.'}</div>`}
         </div>
 
         <div class="footer">
@@ -341,6 +373,12 @@ export class RouterDashboard extends LitElement {
             : '—'}
         </div>
       </main>
+
+      ${this._visitedSettings ? html`<main class="settings-main" ?hidden=${!settingsOpen}>
+        <settings-view .section=${this.settingsSection ?? 'routing'} .preferences=${this.preferences}
+          @settings-draft-change=${event => { this.dirtySettingsSections = event.detail }}
+          @preferences-saved=${event => { this.preferences = event.detail }}></settings-view>
+      </main>` : nothing}
 
       <unified-request-drawer
         .open=${this.drawerOpen}
