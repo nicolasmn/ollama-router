@@ -19,23 +19,14 @@ import pino from 'pino'
 import type { Application, Request, Response } from 'express'
 import { AUDIO_MAX_CAPTURE_BYTES, resolveAudioCaptureDir } from '../config.js'
 import type { DiscoveryManager } from '../discovery-manager.js'
-import type { LoadManager } from '../load-manager.js'
+import type { LoadManager } from '../routing-state.js'
 import type { RequestRouter } from '../request-router.js'
 import type { RequestHistoryManager } from '../request-history.js'
-import { makeRequestId, inferenceTimeout } from './request-helpers.js'
+import { inferenceTimeout, makeRequestId, readRawBody } from './request-helpers.js'
 
 const logger = pino()
 
 type AudioTaskType = 'speech' | 'transcription' | 'translation'
-
-function readRawBody(req: Request): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    req.on('data', (chunk: Buffer) => chunks.push(chunk))
-    req.on('end', () => resolve(Buffer.concat(chunks)))
-    req.on('error', reject)
-  })
-}
 
 /** Extract the `model` field from a JSON body or a multipart/form-data body. */
 function extractModel(raw: Buffer, contentType: string): string | undefined {

@@ -2,7 +2,6 @@
 // footprints, a failing /api/ps leaves the node reachable, and /admin/inventory
 // exposes it all.
 import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals'
-import http from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,11 +11,12 @@ const mockRequest = jest.fn<(...args: any[]) => any>()
 jest.unstable_mockModule('undici', () => ({ request: mockRequest }))
 
 const { DiscoveryManager } = await import('../src/discovery-manager.js')
-const { LoadManager } = await import('../src/load-manager.js')
+const { LoadManager } = await import('../src/routing-state.js')
 const { RequestHistoryManager } = await import('../src/request-history.js')
 const { createAdminRouter } = await import('../src/routes/admin.js')
 const { parseNodeMemoryGb } = await import('../src/config.js')
 const { default: express } = await import('express')
+const { listen, close, serverUrl } = await import('./fixtures.js')
 const { NodeInfo, ModelInfo, ModelProfile } = await import('../src/models.js')
 const { computeEvictionSignal, FOOTPRINT_DISK_FACTOR } = await import('../src/routing-score.js')
 
@@ -236,23 +236,12 @@ describe('GET /admin/inventory — loaded-model state', () => {
         dashboardSecret: 'test-secret',
       }),
     )
-    const server = await new Promise<http.Server>((resolve) => {
-      const s = app.listen(0, '127.0.0.1', () => resolve(s))
-    })
+    const server = await listen(app)
     try {
-      const { port } = server.address() as { port: number }
-      const data = await new Promise<any>((resolve, reject) => {
-        http
-          .get(
-            { hostname: '127.0.0.1', port, path: '/admin/inventory', headers: { Cookie: 'dashboard_token=test-secret' } },
-            (res) => {
-              let body = ''
-              res.on('data', (c) => { body += c })
-              res.on('end', () => resolve(JSON.parse(body)))
-            },
-          )
-          .on('error', reject)
+      const response = await fetch(serverUrl(server) + '/admin/inventory', {
+        headers: { Cookie: 'dashboard_token=test-secret' },
       })
+      const data = await response.json()
       const node = data.nodes[HOST]
       expect(node.memoryBytes).toBe(32 * GB)
       expect(node.memorySource).toBe('config')
@@ -266,7 +255,7 @@ describe('GET /admin/inventory — loaded-model state', () => {
       expect(node.models['gemma4:e2b-mlx'].measuredFootprint).toBe(7.4 * GB)
       expect(node.models['gpt-oss:20b'].measuredFootprint).toBe(0)
     } finally {
-      await new Promise((resolve) => server.close(resolve))
+      await close(server)
     }
   })
 })

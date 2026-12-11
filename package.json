@@ -5,10 +5,11 @@
   "scripts": {
     "clean": "rm -rf dist",
     "build:ts": "tsc -p tsconfig.build.json",
-    "build:dashboard": "esbuild src/dashboard/dashboard-app.js --bundle --outfile=dist/src/dashboard/dashboard-bundle.js --format=esm --minify && node scripts/copy-dashboard-assets.js",
+    "bundle:dashboard": "esbuild dashboard-bundle=src/dashboard/dashboard-app.js src/dashboard/styles.css --bundle --outdir=dist/src/dashboard --format=esm",
+    "build:dashboard": "npm run bundle:dashboard -- --minify && node scripts/copy-dashboard-assets.js",
     "build": "npm run clean && npm run build:ts && npm run build:dashboard",
     "start": "node dist/index.js",
-    "dev": "npm run build && NODE_ENV=development concurrently --names ts,dashboard,app \"tsc -p tsconfig.build.json --watch --preserveWatchOutput\" \"esbuild src/dashboard/dashboard-app.js --bundle --outfile=dist/src/dashboard/dashboard-bundle.js --format=esm --watch\" \"tsx watch index.ts\"",
+    "dev": "npm run build && NODE_ENV=development concurrently --names ts,dashboard,app \"tsc -p tsconfig.build.json --watch --preserveWatchOutput\" \"npm run bundle:dashboard -- --watch=forever\" \"tsx watch index.ts\"",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm run lint && npm test",
     "service": "node scripts/service.js",

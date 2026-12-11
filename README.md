@@ -26,7 +26,7 @@ curl http://localhost:8000/v1/chat/completions \
 
 List models with `GET /v1/models` or `GET /api/tags`. Choose a pulled model by name, or use `auto`, `auto-fast`, `auto-think`, or `auto-local`. Use `auto-local` to exclude cloud hosts when cloud routing is configured. Unknown names return 404 by default. Send typed decision requests to `POST /v1/systemone`.
 
-Streaming uses one selected host. Non-streaming inference can retry another eligible host. The router also accepts stateless Responses requests and audio requests. See the [registered routes](src/routes/index.ts) and [HTTP examples in the test suite](tests/pass-through-routes.test.ts).
+Streaming uses one selected host. Non-streaming inference can retry another eligible host. The router also accepts stateless Responses requests and audio requests. See the [registered routes](src/app.ts) and [HTTP examples in the test suite](tests/pass-through-routes.test.ts).
 
 ## Operate the router
 

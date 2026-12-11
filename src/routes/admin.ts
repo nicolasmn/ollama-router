@@ -1,17 +1,15 @@
 // admin.ts - Internal admin + inventory routes
-import express from 'express'
-import type { Router } from 'express'
+import express, { type Router } from 'express'
 import { request as undiciRequest } from 'undici'
 import { timingSafeEqual } from 'node:crypto'
+import { WebSocket, WebSocketServer } from 'ws'
 import { createReadStream } from 'node:fs'
-import type { IncomingHttpHeaders } from 'node:http'
+import type { IncomingHttpHeaders, Server } from 'node:http'
 import type { DiscoveryManager } from '../discovery-manager.js'
-import type { LoadManager } from '../load-manager.js'
-import type { RequestHistoryManager } from '../request-history.js'
-import { forceModelStore } from '../force-model-store.js'
-import { disabledModelsStore } from '../disabled-models-store.js'
+import { disabledModelsStore, forceModelStore, type LoadManager } from '../routing-state.js'
+import type { RequestEntry, RequestHistoryManager } from '../request-history.js'
 import { cloudUsageStore } from '../cloud-usage.js'
-import { readJsonBody } from '../read-body.js'
+import { readJsonBody } from './request-helpers.js'
 import { createLogger } from '../logger.js'
 import { RouterSettingsStore, InvalidSetting } from '../router-settings.js'
 
@@ -27,7 +25,7 @@ export interface AdminRouterDeps {
   discoveryManager: DiscoveryManager
   loadManager: LoadManager
   requestHistoryManager: RequestHistoryManager
-  /** Dashboard gate cookie value (see routes/index.ts). */
+  /** Dashboard gate cookie value (see app.ts). */
   dashboardSecret: string
 }
 
@@ -43,6 +41,52 @@ function isDashboardClient(req: { headers: IncomingHttpHeaders }, secret: string
   const actual = Buffer.from(sent)
   const expected = Buffer.from(secret)
   return actual.length === expected.length && timingSafeEqual(actual, expected)
+}
+
+// HTTP inventory includes learned memory. WebSocket snapshots trade those
+// fields for per-model activity on the live dashboard.
+function inventorySnapshot(
+  discovery: DiscoveryManager,
+  load: LoadManager,
+  activeModels?: Map<string, Map<string, number>>,
+) {
+  return Object.fromEntries(Array.from(discovery.getNodes(), ([host, node]) => {
+    const cloud = node.cloud ?? false
+    const models = Object.fromEntries(Array.from(node.models, ([name, info]) => [name, {
+      name: info.name, family: info.family, size: info.size, profile: info.profile,
+      recentLatency: info.recentLatency, recentTps: info.recentTps, recentTtft: info.recentTtft,
+      recentLoadMs: info.recentLoadMs, systemoneMaxCriteria: info.systemoneMaxCriteria,
+      failures: info.failures, totalRequests: activeModels ? info.totalRequests || 0 : info.totalRequests,
+      lastRoutingEndpoint: info.lastRoutingEndpoint, lastRoutedAt: info.lastRoutedAt,
+      disabled: disabledModelsStore.isDisabled(activeModels ? host : node.host, name),
+      ...(activeModels
+        ? { activeRequests: activeModels.get(host)?.get(name) || 0 }
+        : { measuredFootprint: info.measuredFootprint }),
+    }]))
+    const summary = {
+      host: node.host, reachable: node.reachable, cloud, lastSeen: node.lastSeen, mac: node.mac, models,
+      activeRequests: load.getCurrentLoad(host), atCapacity: load.isAtCapacity(host),
+      utilization: load.getUtilization(host), maxConcurrentRequests: cloud ? null : load.getMaxConcurrentPerNode(),
+    }
+    if (activeModels) return [host, summary]
+    const memory = discovery.getNodeMemory(host)
+    return [host, {
+      ...summary, failures: node.failures, modelCount: node.models.size,
+      memoryBytes: memory.bytes, memorySource: memory.source,
+      fitBytes: cloud ? null : node.memory.fitBytes || null, noFitBytes: cloud ? null : node.memory.noFitBytes || null,
+      loadedLimit: discovery.getNodeLoadedLimit(host),
+      loaded: node.loaded ? { updatedAt: node.loaded.updatedAt, models: node.loaded.models } : null,
+    }]
+  }))
+}
+
+export function healthHandler(discoveryManager: DiscoveryManager): express.RequestHandler {
+  return (_req, res) => {
+    const reachableNodes = discoveryManager.getReachableNodeCount()
+    const status = reachableNodes > 0 ? 'ok' : 'degraded'
+    const httpStatus = reachableNodes > 0 ? 200 : 503
+    res.status(httpStatus).json({ status, reachableNodes })
+  }
 }
 
 export function createAdminRouter({
@@ -83,75 +127,15 @@ export function createAdminRouter({
       }
     })
   }
-  r.get('/health', (_req, res) => {
-    const reachableNodes = discoveryManager.getReachableNodeCount()
-    const status = reachableNodes > 0 ? 'ok' : 'degraded'
-    const httpStatus = reachableNodes > 0 ? 200 : 503
-    res.status(httpStatus).json({ status, reachableNodes })
-  })
+  r.get('/health', healthHandler(discoveryManager))
 
   r.get('/inventory', (_req, res) => {
-    const nodes = discoveryManager.getNodes()
     const scanStatus = discoveryManager.getScanStatus()
     const reachableCount = discoveryManager.getReachableNodeCount()
     const result: Record<string, unknown> = {
       reachableCount,
-      nodeCount: nodes.size,
-      nodes: Object.fromEntries(
-        Array.from(nodes.entries()).map(([host, node]) => {
-          const isCloud = node.cloud ?? false
-          const memory = discoveryManager.getNodeMemory(host)
-          return [
-            host,
-            {
-              host: node.host,
-              reachable: node.reachable,
-              cloud: isCloud,
-              lastSeen: node.lastSeen,
-              failures: node.failures,
-              mac: node.mac,
-              activeRequests: loadManager.getCurrentLoad(host),
-              // Cloud nodes have no concurrency cap — return null so UI hides the capacity bar
-              maxConcurrentRequests: isCloud
-                ? null
-                : loadManager.getMaxConcurrentPerNode(),
-              atCapacity: loadManager.isAtCapacity(host),
-              utilization: loadManager.getUtilization(host),
-              modelCount: node.models.size,
-              memoryBytes: memory.bytes,
-              memorySource: memory.source,
-              fitBytes: isCloud ? null : node.memory.fitBytes || null,
-              noFitBytes: isCloud ? null : node.memory.noFitBytes || null,
-              loadedLimit: discoveryManager.getNodeLoadedLimit(host),
-              loaded: node.loaded
-                ? { updatedAt: node.loaded.updatedAt, models: node.loaded.models }
-                : null,
-              models: Object.fromEntries(
-                Array.from(node.models.entries()).map(([name, info]) => [
-                  name,
-                  {
-                    name: info.name,
-                    family: info.family,
-                    size: info.size,
-                    profile: info.profile,
-                    recentLatency: info.recentLatency,
-                    recentTps: info.recentTps,
-                    recentTtft: info.recentTtft,
-                    recentLoadMs: info.recentLoadMs,
-                    systemoneMaxCriteria: info.systemoneMaxCriteria,
-                    failures: info.failures,
-                    totalRequests: info.totalRequests,
-                    lastRoutingEndpoint: info.lastRoutingEndpoint,
-                    lastRoutedAt: info.lastRoutedAt,
-                    measuredFootprint: info.measuredFootprint,
-                    disabled: disabledModelsStore.isDisabled(node.host, name),
-                  },
-                ]),
-              ),
-            },
-          ]
-        }),
-      ),
+      nodeCount: discoveryManager.getNodes().size,
+      nodes: inventorySnapshot(discoveryManager, loadManager),
       scan: {
         ...scanStatus,
         autoDiscover: discoveryManager.autoDiscover,
@@ -205,7 +189,7 @@ export function createAdminRouter({
       return
     }
     try {
-      const { sendWakeOnLan } = await import('../wol.js')
+      const { sendWakeOnLan } = await import('../network.js')
       await sendWakeOnLan(node.mac)
       logger.info({ host, mac: node.mac }, 'Wake-on-LAN sent via admin API')
       res.json({ ok: true, host, mac: node.mac })
@@ -243,7 +227,7 @@ export function createAdminRouter({
   // Single request detail — used by the dashboard drawer to hydrate message
   // threads (the periodic WS broadcast omits messageList to stay cheap).
   // Gated on a per-process token cookie set when the dashboard page is served;
-  // see routes/index.ts. Prevents random LAN/local clients from reading the
+  // see app.ts. Prevents random LAN/local clients from reading the
   // private message threads without first visiting the dashboard.
   r.get('/requests/:requestId', (req, res) => {
     if (!isDashboardClient(req, dashboardSecret)) {
@@ -502,4 +486,86 @@ export function createAdminRouter({
   })
 
   return r
+}
+
+const BROADCAST_INTERVAL_MS = 2000
+const ACTIVE_STATUSES = new Set(['waiting', 'running'])
+
+export interface WsManagerConfig {
+  server: Server
+  discoveryManager: DiscoveryManager
+  loadManager: LoadManager
+  requestHistoryManager: RequestHistoryManager
+}
+
+function getLastAttempt(request: RequestEntry) {
+  return request.attempts?.at(-1)
+}
+
+function deriveDisplayStatuses(requests: RequestEntry[]): RequestEntry[] {
+  const byNode = new Map<string, RequestEntry[]>()
+  for (const request of requests) {
+    if (!ACTIVE_STATUSES.has(request.status)) continue
+    const lastAttempt = getLastAttempt(request)
+    if (!lastAttempt?.nodeHost) continue
+    if (!byNode.has(lastAttempt.nodeHost)) byNode.set(lastAttempt.nodeHost, [])
+    byNode.get(lastAttempt.nodeHost)!.push(request)
+  }
+  for (const pending of byNode.values()) {
+    pending.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+    for (let i = 0; i < pending.length; i++) {
+      pending[i].status = i === 0 ? 'running' : 'waiting'
+    }
+  }
+  return requests
+}
+
+export class WsManager {
+  private server: WebSocketServer
+  private timer: NodeJS.Timeout
+
+  constructor({ server, discoveryManager, loadManager, requestHistoryManager }: WsManagerConfig) {
+    this.server = new WebSocketServer({ server, path: '/ws' })
+
+    function snapshot() {
+      const requests = deriveDisplayStatuses(requestHistoryManager.getRecentRequests())
+      const activeModels = new Map<string, Map<string, number>>()
+      for (const request of requests) {
+        const attempt = getLastAttempt(request)
+        if (request.status !== 'running' || !attempt) continue
+        const counts = activeModels.get(attempt.nodeHost) ?? new Map<string, number>()
+        counts.set(attempt.modelName, (counts.get(attempt.modelName) || 0) + 1)
+        activeModels.set(attempt.nodeHost, counts)
+      }
+      const { inProgress, lastScanMs, lastScanAgo } = discoveryManager.getScanStatus()
+      return JSON.stringify({
+        type: 'inventory',
+        data: {
+          timestamp: Date.now(),
+          nodes: inventorySnapshot(discoveryManager, loadManager, activeModels),
+          requests: requests.map(request => ({ ...request, hasMessages: request.messageCount > 0 })),
+          forceOverride: forceModelStore.get(),
+          cloudUsage: cloudUsageStore.get(),
+          scan: {
+            inProgress, lastScanMs, lastScanAgo, nextScanInterval: discoveryManager._determineNextScanInterval(),
+            isNetworkConnected: discoveryManager.isConnectedToNetworkNodes(),
+          },
+        },
+      })
+    }
+
+    this.server.on('connection', socket => socket.send(snapshot()))
+    this.timer = setInterval(() => {
+      if (!this.server.clients.size) return
+      const message = snapshot()
+      for (const socket of this.server.clients) {
+        if (socket.readyState === WebSocket.OPEN) socket.send(message)
+      }
+    }, BROADCAST_INTERVAL_MS)
+  }
+
+  stop(): void {
+    clearInterval(this.timer)
+    this.server.close()
+  }
 }
