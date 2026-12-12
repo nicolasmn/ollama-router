@@ -6,6 +6,7 @@ import {
 import { resolveNodeMemoryBytes, type NodeMemoryEntry } from './config.js'
 import type { RouterSettings } from './router-settings.js'
 import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint } from './routing-score.js'
+import { ema, observeWorkload, type InferencePlan, type PromptUsage } from './inference-plan.js'
 import { createLogger } from './logger.js'
 import { MetricsStore, type PersistedModelMetrics } from './metrics-store.js'
 import { NetworkScanner, getSelfAddresses, arpLookup, sendWakeOnLan, extractIp } from './network.js'
@@ -13,7 +14,6 @@ import type { AnalysisResult } from './request-analyzer.js'
 
 const logger = createLogger('discovery')
 
-const EMA_ALPHA = 0.2
 const PROBE_FAILURE_THRESHOLD = 2
 const PROBE_HEADERS_TIMEOUT = 15_000
 const PROBE_BODY_TIMEOUT = 15_000
@@ -269,6 +269,7 @@ export class DiscoveryManager {
       supportsThinking: capabilities.has('thinking'),
       supportsDecision: capabilities.has('decision'),
       isEmbedding: capabilities.has('embedding'),
+      isRemote: !!(d.remote_host || d.remote_model),
     })
   }
 
@@ -365,7 +366,7 @@ export class DiscoveryManager {
       for (const [name, m] of modelMetrics) {
         const model = node.models.get(name)
         if (!model) continue
-        model.recentLatency = m.recentLatency
+        model.workloads = m.workloads
         model.recentTps = m.recentTps
         model.recentTtft = m.recentTtft ?? 0
         model.recentLoadMs = m.recentLoadMs ?? 0
@@ -558,7 +559,7 @@ export class DiscoveryManager {
       for (const name of node.models.keys()) {
         if (!seenNames.has(name)) node.models.delete(name)
       }
-      await this._probeLoadedModels(host, node)
+      await this.refreshLoadedModels(host)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown probe failure'
       this._recordProbeFailure(host, message)
@@ -570,10 +571,13 @@ export class DiscoveryManager {
    * measured footprint. Best-effort: a failure leaves the node reachable and
    * marks its loaded state unknown (null), which disables eviction scoring.
    */
-  private async _probeLoadedModels(host: string, node: NodeInfo): Promise<void> {
+  async refreshLoadedModels(host: string, signal?: AbortSignal): Promise<void> {
+    const node = this.inventory.get(host)
+    if (!node?.reachable || node.cloud) return
     try {
       const { request } = await import('undici')
       const psResp = await request(`${host}/api/ps`, {
+        signal,
         headersTimeout: PROBE_HEADERS_TIMEOUT,
         bodyTimeout: PROBE_BODY_TIMEOUT,
       })
@@ -592,7 +596,9 @@ export class DiscoveryManager {
         const expires = typeof raw.expires_at === 'string' ? Date.parse(raw.expires_at) : NaN
         loaded.push({
           name,
+          ...(typeof raw.digest === 'string' ? { digest: raw.digest } : {}),
           size,
+          ...(typeof raw.context_length === 'number' && raw.context_length > 0 ? { contextLength: raw.context_length } : {}),
           sizeVram: typeof raw.size_vram === 'number' ? raw.size_vram : 0,
           expiresAt: Number.isFinite(expires) ? expires : 0,
         })
@@ -603,6 +609,7 @@ export class DiscoveryManager {
       node.loaded = { models: loaded, updatedAt: now }
       observeLoadedSnapshot(node.memory, loaded, now)
     } catch (err) {
+      if (signal?.aborted) return
       node.loaded = null
       node.memory.lastSnapshot = null
       logger.debug({ host, err: err instanceof Error ? err.message : String(err) }, 'Loaded-model probe failed')
@@ -628,17 +635,33 @@ export class DiscoveryManager {
    * interval sees current free memory. The next /api/ps poll replaces the
    * snapshot, so no attempt is made to guess which model Ollama unloads.
    */
-  noteModelDispatched(host: string, modelName: string, now: number = Date.now()): void {
+  noteModelDispatched(host: string, modelName: string, now: number = Date.now(), requestedContext?: number): void {
     const node = this.inventory.get(host)
     const model = node?.models.get(modelName)
     if (!node || !model) return
     model.lastRoutedAt = now
     const loaded = node.loaded
-    if (!loaded || loaded.models.some((m) => m.name === modelName)) return
-    const size = estimateFootprint(model).bytes
+    if (!loaded || node.cloud || model.profile.isRemote) return
+
+    // Keep the last confirmed snapshot intact for eviction learning. A
+    // redispatch reserves one slot, including just before or after expiry.
+    const current = loaded.models.find(m => m.name === modelName)
+    const expiresAt = now + DEFAULT_KEEP_ALIVE_MS
+    const expanding = requestedContext && current?.contextLength && requestedContext > current.contextLength
+    let reservation: LoadedModel
+    if (current && !expanding && (!current.expiresAt || current.expiresAt > now)) {
+      if (!current.expiresAt || current.expiresAt >= expiresAt) return
+      reservation = { ...current, expiresAt }
+    } else {
+      const size = estimateFootprint(model, current, requestedContext).bytes
+      reservation = {
+        name: modelName, size, sizeVram: size, pending: true, expiresAt,
+        ...(requestedContext && requestedContext > 0 ? { contextLength: requestedContext } : {}),
+      }
+    }
     node.loaded = {
       ...loaded,
-      models: [...loaded.models, { name: modelName, size, sizeVram: size, expiresAt: now + DEFAULT_KEEP_ALIVE_MS }],
+      models: current ? loaded.models.map(m => m === current ? reservation : m) : [...loaded.models, reservation],
     }
   }
 
@@ -796,7 +819,7 @@ export class DiscoveryManager {
       for (const [name, freshModel] of freshNode.models) {
         const existingModel = existing.models.get(name)
         if (existingModel) {
-          freshModel.recentLatency = existingModel.recentLatency
+          freshModel.workloads = existingModel.workloads
           freshModel.recentTps = existingModel.recentTps
           freshModel.recentTtft = existingModel.recentTtft
           freshModel.recentLoadMs = existingModel.recentLoadMs
@@ -817,7 +840,7 @@ export class DiscoveryManager {
     latencyMs: number,
     tokens: number,
     endpoint?: string,
-    extra?: { ttftMs?: number; loadMs?: number; decodeMs?: number },
+    extra?: { ttftMs?: number; loadMs?: number; decodeMs?: number; plan?: InferencePlan; prompt?: PromptUsage },
   ): void {
     const node = this.inventory.get(nodeHost)
     const model = node?.models.get(modelName)
@@ -835,31 +858,12 @@ export class DiscoveryManager {
           : latencyMs
     const tps = tokens > 0 && decodeWindowMs > 0 ? (tokens / decodeWindowMs) * 1000 : 0
 
-    if (model.totalRequests === 0) {
-      model.recentLatency = latencyMs
-      if (tps > 0) model.recentTps = tps
-    } else {
-      model.recentLatency = EMA_ALPHA * latencyMs + (1 - EMA_ALPHA) * model.recentLatency
-      if (tps > 0) {
-        model.recentTps = EMA_ALPHA * tps + (1 - EMA_ALPHA) * model.recentTps
-      }
+    if (tps > 0) model.recentTps = ema(model.recentTps || undefined, tps)
+    if (extra?.ttftMs && extra.ttftMs > 0) model.recentTtft = ema(model.recentTtft || undefined, extra.ttftMs)
+    if (loadMs > 0 && (!extra?.plan || extra.plan.cold)) {
+      model.recentLoadMs = ema(model.recentLoadMs || undefined, loadMs)
     }
-
-    // Time-to-first-token (streaming) and model load duration each get their
-    // own EMA. Without the per-request ttftMs signal these stay 0.
-    const ttftMs = extra?.ttftMs && extra.ttftMs > 0 ? extra.ttftMs : 0
-    if (ttftMs > 0) {
-      model.recentTtft =
-        model.recentTtft > 0
-          ? EMA_ALPHA * ttftMs + (1 - EMA_ALPHA) * model.recentTtft
-          : ttftMs
-    }
-    if (loadMs > 0) {
-      model.recentLoadMs =
-        model.recentLoadMs > 0
-          ? EMA_ALPHA * loadMs + (1 - EMA_ALPHA) * model.recentLoadMs
-          : loadMs
-    }
+    if (extra?.plan) observeWorkload(model, extra.plan, tokens, extra.prompt)
 
     model.totalRequests++
     model.lastRoutedAt = Date.now()

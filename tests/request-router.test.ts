@@ -519,10 +519,10 @@ describe('RequestRouter', () => {
         ['http://cloud:11434'],
         {
           'http://local:11434': {
-            'gemma4:e4b': { recentLatency: 500, recentTps: 20 },
+            'gemma4:e4b': { recentTtft: 500, recentTps: 20 },
           },
           'http://cloud:11434': {
-            'gemma4:e4b': { recentLatency: 300, recentTps: 25 },
+            'gemma4:e4b': { recentTtft: 300, recentTps: 25 },
           },
         },
       )

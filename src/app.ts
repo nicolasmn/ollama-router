@@ -3,7 +3,7 @@ import http from 'node:http'
 import { dirname, join } from 'node:path'
 import express from 'express'
 import { createLogger } from './logger.js'
-import { RouterSettingsStore } from './router-settings.js'
+import { RouterSettingsStore, tuningDefaults } from './router-settings.js'
 import { DiscoveryManager, DEFAULT_SCAN_INTERVAL_ACTIVE } from './discovery-manager.js'
 import { disabledModelsStore, LoadManager } from './routing-state.js'
 import { RequestHistoryManager } from './request-history.js'
@@ -123,6 +123,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
   const requestRouter = new RequestRouter(discoveryManager, loadManager)
   const requestHistoryManager = new RequestHistoryManager()
   const settings = new RouterSettingsStore({
+    ...tuningDefaults,
     maxConcurrentPerNode: config.maxConcurrentPerNode,
     fallbackToAuto: ROUTER_FALLBACK_TO_AUTO,
     inferenceTimeout: INFERENCE_TIMEOUT,
@@ -134,6 +135,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
     loadManager.setMaxConcurrentPerNode(values.maxConcurrentPerNode)
     discoveryManager.configureDiscovery(values)
     requestRouter.setFallbackToAuto(values.fallbackToAuto)
+    requestRouter.configureTuning(values)
   })
 
   // Run discovery in the background so the HTTP server can start immediately.

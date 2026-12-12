@@ -171,9 +171,8 @@ export function summarizePayload(nodes = []) {
     (sum, node) => sum + (node.activeRequests || 0),
     0,
   )
-  // Prefer the real first-token latency; fall back to legacy wall-clock data
   const lats = allModels
-    .map((model) => model.recentTtft > 0 ? model.recentTtft : model.recentLatency)
+    .map((model) => model.recentTtft)
     .filter((value) => value > 0)
   const tpsList = allModels
     .map((model) => model.recentTps)
@@ -248,6 +247,7 @@ function hasBreakdown(candidate) {
 const CORE_FACTORS = new Set(['quality', 'latency', 'throughput', 'context', 'warm'])
 
 function isRelevant(factor, pointsAcross) {
+  if (factor.id === 'thinking' && factor.source === 'live') return true
   if (CORE_FACTORS.has(factor.id)) return factor.weight > 0
   return pointsAcross.some((p) => p !== 0)
 }
@@ -312,7 +312,7 @@ function renderWeightBar(profile, factors) {
 }
 
 /** Summary block above the candidate list: profile, weights, verdict. */
-export function renderDecisionSummary(candidates) {
+export function renderDecisionSummary(candidates, decision) {
   const scored = (candidates || []).filter(hasBreakdown)
   if (!scored.length) return ''
   const { profile, factors } = scored[0].rationale
@@ -320,7 +320,11 @@ export function renderDecisionSummary(candidates) {
     <div class="rd-summary">
       <div class="rd-profile">
         <span class="badge b-blue">${profile.kind}</span>
-        <span class="rd-profile-reason">${profile.reason}</span>
+        <span class="rd-profile-reason">${decision ? html`
+          ${decision.model} · ${decision.effort ?? decision.fallback}
+          · ${decision.cached ? 'cached' : fmt.duration(decision.elapsedMs)}
+          ${decision.fallback ? ` · ${profile.reason}` : ''}
+        ` : profile.reason}</span>
         ${profile.tags.map((t) => html`<span class="badge">${t}</span>`)}
       </div>
       <div class="rd-verdict">${renderVerdict(scored)}</div>
@@ -370,7 +374,7 @@ export function renderScoreMatrix(candidates, winnerKey) {
 }
 
 /** Expanded candidate detail: each factor with its evidence and delta to the winner. */
-export function renderRoutingRationale(candidate, winner) {
+export function renderRoutingRationale(candidate, winner, attempt) {
   if (!hasBreakdown(candidate)) return ''
   const r = candidate.rationale
   const isWinner = winner && winner.modelName === candidate.modelName && winner.nodeHost === candidate.nodeHost
@@ -378,6 +382,11 @@ export function renderRoutingRationale(candidate, winner) {
   const ranking = r.ranking
   return html`
     <div class="rd-detail">
+      ${r.predictedMs ? html`<div class="rd-rank">
+        Estimated ${fmt.duration(r.predictedMs)}
+        ${attempt?.status === 'success' && attempt.latency > 0
+          ? ` · ${Math.round(Math.abs(r.predictedMs - attempt.latency) * 100 / attempt.latency)}% error` : ''}
+      </div>` : ''}
       ${ranking && ranking.against
         ? html`<div class="rd-rank">
             ${isWinner

@@ -54,14 +54,14 @@ function inventorySnapshot(
     const cloud = node.cloud ?? false
     const models = Object.fromEntries(Array.from(node.models, ([name, info]) => [name, {
       name: info.name, family: info.family, size: info.size, profile: info.profile,
-      recentLatency: info.recentLatency, recentTps: info.recentTps, recentTtft: info.recentTtft,
-      recentLoadMs: info.recentLoadMs, systemoneMaxCriteria: info.systemoneMaxCriteria,
+      recentTps: info.recentTps, recentTtft: info.recentTtft,
+      systemoneMaxCriteria: info.systemoneMaxCriteria,
       failures: info.failures, totalRequests: activeModels ? info.totalRequests || 0 : info.totalRequests,
       lastRoutingEndpoint: info.lastRoutingEndpoint, lastRoutedAt: info.lastRoutedAt,
       disabled: disabledModelsStore.isDisabled(activeModels ? host : node.host, name),
       ...(activeModels
         ? { activeRequests: activeModels.get(host)?.get(name) || 0 }
-        : { measuredFootprint: info.measuredFootprint }),
+        : { measuredFootprint: info.measuredFootprint, recentLoadMs: info.recentLoadMs }),
     }]))
     const summary = {
       host: node.host, reachable: node.reachable, cloud, lastSeen: node.lastSeen, mac: node.mac, models,

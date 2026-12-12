@@ -11,8 +11,9 @@
 // (never a free full-marks default) and blended with real measurements as
 // samples accumulate.
 
+import { predictDuration, type InferencePlan } from './inference-plan.js'
 import type { AnalysisResult } from './request-analyzer.js'
-import type { LoadedState, ModelInfo } from './models.js'
+import type { LoadedModel, LoadedState, ModelInfo } from './models.js'
 import type { CloudUsage } from './cloud-usage.js'
 
 export type ProfileKind = 'fast' | 'chat' | 'complex' | 'reasoning'
@@ -77,6 +78,7 @@ export interface ScoreBreakdown {
   factors: ScoreFactor[]
   total: number
   ranking?: RankingInfo
+  predictedMs?: number
 }
 
 export interface WarmSignal {
@@ -92,6 +94,9 @@ export interface EvictionSignal {
 }
 
 export interface ScoreInput {
+  plan?: InferencePlan
+  predictive?: boolean
+  adaptiveContext?: boolean
   modelInfo: ModelInfo
   profile: TaskProfile
   analysis: AnalysisResult
@@ -207,6 +212,10 @@ export class TaskProfile {
     if (alias === 'auto-fast') {
       kind = 'fast'
       reason = 'alias auto-fast'
+    } else if (analysis.decision?.effort) {
+      const effort = analysis.decision.effort
+      kind = ({ minimal: 'fast', low: 'chat', medium: 'complex', high: 'reasoning' } as const)[effort]
+      reason = 'EmbeddingGemma'
     } else if (analysis.preferReasoning) {
       kind = 'reasoning'
       reason = analysis.hasCodeSignals ? 'code / analytical content' : 'analytical content'
@@ -233,10 +242,10 @@ export class TaskProfile {
     if (tokens > LONG_CONTEXT_TOKENS) tags.push('long-context')
     if (turns > 10) tags.push('multi-turn')
 
-    // auto-think already filters to thinking-capable models, so the factor
-    // cannot discriminate between candidates.
+    // Avoid penalizing the capability an auto-fast client explicitly chose.
     const base = PROFILE_WEIGHTS[kind]
-    const weights: FactorWeights = alias === 'auto-think' ? { ...base, thinking: 0 } : base
+    const fixedThinking = alias === 'auto-think' || (alias === 'auto-fast' && analysis.clientThinking !== undefined)
+    const weights: FactorWeights = fixedThinking ? { ...base, thinking: 0 } : base
     return new TaskProfile(kind, reason, tags, weights)
   }
 
@@ -299,8 +308,16 @@ export function computeWarmSignal(
   return { value: 0, detail: 'no model is currently hot on this node' }
 }
 
-/** In-memory bytes a model will need: measured via /api/ps once seen loaded, else disk size × safety factor. */
-export function estimateFootprint(model: ModelInfo): { bytes: number; measured: boolean } {
+/** Use the same estimate for eviction scoring and the dispatch reservation. */
+export function estimateFootprint(model: ModelInfo, current?: LoadedModel, requestedContext?: number): { bytes: number; measured: boolean } {
+  if (current && current.size > 0) {
+    // Approximate KV cache growth from the observed non-weight bytes.
+    if (requestedContext && current.contextLength && requestedContext > current.contextLength) {
+      const overhead = model.size > 0 ? Math.max(0, current.size - model.size) : 0
+      return { bytes: current.size + overhead * (requestedContext / current.contextLength - 1), measured: false }
+    }
+    return { bytes: current.size, measured: !current.pending }
+  }
   if (model.measuredFootprint > 0) return { bytes: model.measuredFootprint, measured: true }
   return { bytes: model.size * FOOTPRINT_DISK_FACTOR, measured: false }
 }
@@ -323,12 +340,19 @@ export function computeEvictionSignal(
   isCloud: boolean,
   now: number = Date.now(),
   loadedLimit: number = Infinity,
+  requestedContext?: number,
 ): EvictionSignal {
   if (isCloud) return { value: 0, detail: 'cloud node manages model loading itself' }
   if (loaded === null) return { value: 0, detail: 'loaded models unknown' }
-  if (loaded.models.some((m) => m.name === model.name)) return { value: 0, detail: 'already loaded on this node' }
+  const current = loaded.models.find(m => m.name === model.name)
+  const footprint = estimateFootprint(model, current, requestedContext)
+  if (current) {
+    if (footprint.bytes <= current.size && (!current.expiresAt || current.expiresAt > now)) {
+      return { value: 0, detail: 'already loaded on this node' }
+    }
+    loaded = { ...loaded, models: loaded.models.filter(m => m !== current) }
+  }
 
-  const footprint = estimateFootprint(model)
   const need = `${formatGb(footprint.bytes)} GB${footprint.measured ? '' : ' (estimated)'}`
   const known = capacityBytes !== null && capacityBytes > 0
   if (known && footprint.bytes > capacityBytes) {
@@ -383,19 +407,33 @@ function lastUsedAt(
 
 export function scoreCandidate(input: ScoreInput): ScoreBreakdown {
   const { modelInfo, profile, analysis, isCloud, utilization, warm, eviction, cloudUsagePressure: usage } = input
-  const w = profile.weights
-  const factors: ScoreFactor[] = [
-    qualityFactor(modelInfo, profile, w.quality),
-    latencyFactor(modelInfo, isCloud, w.latency),
-    throughputFactor(modelInfo, isCloud, w.throughput),
-    contextFactor(modelInfo, analysis, w.context),
-    makeFactor('warm', 'Warm model', warm.value, w.warm, 'live', warm.detail),
+  const { plan } = input
+  const predictedMs = plan && predictDuration(modelInfo, plan, utilization, isCloud)
+  const predictive = input.predictive && predictedMs !== undefined
+  const base = profile.weights
+  // The prediction already prices prompt processing, decoding, contention
+  // and a cold load. Replace those factors instead of awarding them twice.
+  const w = predictive ? {
+    ...base, latency: base.latency + base.throughput + base.warm, throughput: 0, warm: 0, load: 0,
+  } : base
+  const factors: ScoreFactor[] = [qualityFactor(modelInfo, profile, w.quality)]
+  if (predictive && plan) {
+    factors.push(makeFactor('latency', 'Expected duration', 1 / (1 + predictedMs / 10000), w.latency,
+      modelInfo.recentTps ? 'blended' : 'estimated',
+      `~${formatTokens(plan.output)} output tokens${plan.cold ? ' including load' : ''}`))
+  } else {
+    factors.push(
+      latencyFactor(modelInfo, isCloud, w.latency),
+      throughputFactor(modelInfo, isCloud, w.throughput),
+      makeFactor('warm', 'Warm model', warm.value, w.warm, 'live', warm.detail),
+      makeFactor('load', 'Node load', -clamp01(utilization), w.load, 'live',
+        utilization > 0 ? `${Math.round(utilization * 100)}% of node slots busy` : 'node idle'),
+    )
+  }
+  factors.push(
+    contextFactor(modelInfo, analysis, w.context, input.adaptiveContext ? plan : undefined),
     makeFactor('eviction', 'Eviction cost', eviction.value, w.eviction, 'live', eviction.detail),
-    thinkingFactor(modelInfo, profile, w.thinking),
-    makeFactor(
-      'load', 'Node load', -clamp01(utilization), w.load, 'live',
-      utilization > 0 ? `${Math.round(utilization * 100)}% of node slots busy` : 'node idle',
-    ),
+    thinkingFactor(modelInfo, profile, w.thinking, analysis.clientThinking ?? plan?.think),
     reliabilityFactor(modelInfo, w.reliability),
     makeFactor(
       'cloudCost', 'Cloud preference', isCloud ? -1 : 0, w.cloudCost, 'static',
@@ -407,9 +445,9 @@ export function scoreCandidate(input: ScoreInput): ScoreBreakdown {
         ? usage > 0 ? `quota pressure ${Math.round(usage * 100)}% (ramps from 70% usage)` : 'quota comfortable'
         : 'local node',
     ),
-  ]
+  )
   const total = round(factors.reduce((sum, f) => sum + f.value * f.weight, 0), 2)
-  return { profile: profile.toSummary(), factors, total }
+  return { profile: { ...profile.toSummary(), weights: w }, factors, total, predictedMs }
 }
 
 /**
@@ -504,8 +542,16 @@ function throughputFactor(modelInfo: ModelInfo, isCloud: boolean, weight: number
   return makeFactor('throughput', 'Throughput', value, weight, est.source, detail)
 }
 
-function contextFactor(modelInfo: ModelInfo, analysis: AnalysisResult, weight: number): ScoreFactor {
+function contextFactor(modelInfo: ModelInfo, analysis: AnalysisResult, weight: number, plan?: InferencePlan): ScoreFactor {
   const contextLength = modelInfo.profile.contextLength || 0
+  if (plan) {
+    const need = analysis.explicitContext || plan.required
+    const action = plan.numCtx ? (plan.numCtx === plan.loaded ? 'reuse' : plan.loaded ? 'expand to' : 'request') : 'loaded'
+    const size = plan.numCtx || plan.loaded
+    const detail = `needs ~${formatTokens(need)} · ${size ? action + ' ' + formatTokens(size) : 'limit ' + formatTokens(contextLength)}`
+    const value = plan.loaded ? (plan.loaded >= need ? 1 : -1) : contextLength >= need ? 0.5 : 0
+    return makeFactor('context', 'Context fit', value, weight, plan.loaded ? 'live' : 'estimated', detail)
+  }
   const need = (analysis.estimatedInputTokens || 0) + (analysis.maxOutputTokens || DEFAULT_OUTPUT_TOKENS)
   // 0 at "just fits", 1 at 2× headroom.
   const value = contextLength > 0 ? clamp01(contextLength / need - 1) : 0
@@ -517,7 +563,7 @@ function contextFactor(modelInfo: ModelInfo, analysis: AnalysisResult, weight: n
   )
 }
 
-function thinkingFactor(modelInfo: ModelInfo, profile: TaskProfile, weight: number): ScoreFactor {
+function thinkingFactor(modelInfo: ModelInfo, profile: TaskProfile, weight: number, setting?: string | boolean): ScoreFactor {
   const thinks = modelInfo.profile.supportsThinking
   // Thinking models spend hidden tokens before the first answer token: good
   // for hard tasks, a handicap when the goal is a fast reply.
@@ -525,7 +571,8 @@ function thinkingFactor(modelInfo: ModelInfo, profile: TaskProfile, weight: numb
   const value = thinks ? sign : 0
   let detail = 'no thinking mode'
   if (thinks) detail = sign < 0 ? 'thinks before answering — slower for quick replies' : 'thinking mode helps on this task'
-  return makeFactor('thinking', 'Thinking', value, weight, 'static', detail)
+  if (setting !== undefined) detail = 'Requested thinking ' + (setting === false ? 'off' : setting === true ? 'on' : setting)
+  return makeFactor('thinking', 'Thinking', setting === false ? 0 : value, weight, setting === undefined ? 'static' : 'live', detail)
 }
 
 function reliabilityFactor(modelInfo: ModelInfo, weight: number): ScoreFactor {

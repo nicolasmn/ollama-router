@@ -2,12 +2,13 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createLogger } from './logger.js'
+import type { Workloads } from './inference-plan.js'
 import type { NodeInfo } from './models.js'
 
 const logger = createLogger('metrics')
 
 export interface PersistedModelMetrics {
-  recentLatency: number
+  workloads?: Workloads
   recentTps: number
   recentTtft: number
   recentLoadMs: number
@@ -71,7 +72,7 @@ export function loadMetrics(filePath: string, cloudUrl?: string): LoadedData {
         const modelMap = new Map<string, PersistedModelMetrics>()
         for (const [name, m] of Object.entries(models)) {
           modelMap.set(name, {
-            recentLatency: m.recentLatency ?? 0,
+            workloads: m.workloads,
             recentTps: m.recentTps ?? 0,
             recentTtft: m.recentTtft ?? 0,
             recentLoadMs: m.recentLoadMs ?? 0,
@@ -126,7 +127,7 @@ export function saveMetrics(
     for (const [name, model] of node.models) {
       const m = model as unknown as PersistedModelMetrics
       if (
-        (m.recentLatency || 0) === 0 &&
+        !m.workloads &&
         (m.recentTps || 0) === 0 &&
         (m.recentTtft || 0) === 0 &&
         (m.recentLoadMs || 0) === 0 &&
@@ -135,7 +136,7 @@ export function saveMetrics(
         (m.measuredFootprint || 0) === 0
       ) continue
       modelRecord[name] = {
-        recentLatency: m.recentLatency,
+        workloads: m.workloads,
         recentTps: m.recentTps,
         recentTtft: m.recentTtft ?? 0,
         recentLoadMs: m.recentLoadMs ?? 0,

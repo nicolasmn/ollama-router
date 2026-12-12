@@ -455,16 +455,8 @@ export class NodeCard extends LitElement {
         <td class="mono" data-label="Params">${fmt.params(model.profile?.parameters)}</td>
         <td class="mono" data-label="Context">${fmt.ctx(model.profile?.contextLength)}</td>
         <td data-label="TTFT">
-          ${(() => {
-            const hasTtft = model.recentTtft > 0
-            const latencyMs = hasTtft ? model.recentTtft : model.recentLatency
-            const title = hasTtft
-              ? `First token after ${fmt.duration(latencyMs)} · model load ~${fmt.duration(model.recentLoadMs)}`
-              : 'Recent response latency (legacy metric, TTFT pending)'
-            return html`<span class="mono ${latCls(latencyMs)}"
-              title=${title}>${fmt.duration(latencyMs)}</span
-            >`
-          })()}
+          <span class="mono ${latCls(model.recentTtft)}"
+            title="Time to the first token of a streamed response">${fmt.duration(model.recentTtft || null)}</span>
         </td>
         <td class="mono" data-label=${tpsHeader}>
           ${(() => {

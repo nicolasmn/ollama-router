@@ -1,5 +1,6 @@
 // request-history.ts - Tracks recent requests for dashboard inspection
 import { createHash } from 'node:crypto'
+import type { Decision } from './reasoning.js'
 import type { ScoreBreakdown } from './routing-score.js'
 
 const DEFAULT_LIMIT = 40
@@ -100,6 +101,7 @@ export interface ConversationInfo {
 }
 
 export interface RequestEntry {
+  decision?: Decision
   requestId: string
   endpointType: string
   conversationId: string
@@ -123,6 +125,7 @@ export interface RequestEntry {
   selectedModel: string | null
   selectedNode: string | null
   tokensGenerated: number
+  tokensPrompt?: number
   /** Time Ollama spent loading the model into memory (ms). 0 = unknown/not reported. */
   modelLoadMs: number
   inputSummary: string
@@ -148,7 +151,7 @@ export interface StartRequestOptions {
   requestId: string
   endpointType: string
   reqBody: Record<string, unknown>
-  analysis: Partial<AnalysisSummary>
+  analysis: Partial<AnalysisSummary> & { isStreaming?: boolean }
   forcedModel?: boolean
   /** Skip heavy request-body capture (message list, preview, conversation id)
    *  when reusing a cached routing decision — the body text isn't needed. */
@@ -173,6 +176,7 @@ export interface FinishRequestOptions {
   failureCategory?: string | null
   retryHint?: string | null
   tokensGenerated?: number
+  tokensPrompt?: number
   modelLoadMs?: number
   modelName?: string | null
   nodeHost?: string | null
@@ -846,7 +850,7 @@ export class RequestHistoryManager {
       conversationSource: conversation.source,
       requestedModel: String(reqBody?.model || 'auto'),
       status: 'waiting',
-      stream: Boolean(reqBody?.stream),
+      stream: analysis.isStreaming ?? Boolean(reqBody?.stream),
       forcedModel,
       createdAt: Date.now(),
       executionStartedAt: 0,
@@ -904,9 +908,11 @@ export class RequestHistoryManager {
       score?: number
       rationale?: ScoreBreakdown | null
     }>,
+    decision?: Decision,
   ): void {
     const entry = this.#findRequest(requestId)
     if (!entry) return
+    if (decision) entry.decision = decision
     const normalised = Array.isArray(candidates)
       ? candidates.filter(Boolean)
       : [candidates].filter(Boolean)
@@ -982,6 +988,7 @@ export class RequestHistoryManager {
     entry.abortReason = result.abortReason || null
     entry.failureCategory = result.failureCategory || null
     entry.retryHint = result.retryHint || null
+    if (result.tokensPrompt) entry.tokensPrompt = result.tokensPrompt
     entry.tokensGenerated = result.tokensGenerated || entry.tokensGenerated || 0
     if (typeof result.modelLoadMs === 'number' && result.modelLoadMs > 0) {
       entry.modelLoadMs = result.modelLoadMs

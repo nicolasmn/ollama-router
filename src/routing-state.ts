@@ -1,3 +1,4 @@
+import { EventEmitter, once } from 'node:events'
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createLogger } from './logger.js'
@@ -161,6 +162,7 @@ const DEFAULT_MAX_CONCURRENT = 3
 export class LoadManager {
   private maxConcurrentPerNode: number
   private loads = new Map<string, number>()
+  private readonly changes = new EventEmitter()
   /** Nodes that bypass the concurrent request cap (e.g. cloud nodes). */
   private unlimitedNodes = new Set<string>()
   private onNodeLoadChange?: (nodeHost: string, currentLoad: number) => void
@@ -186,6 +188,7 @@ export class LoadManager {
 
   setMaxConcurrentPerNode(limit: number): void {
     this.maxConcurrentPerNode = limit
+    for (const host of this.changes.eventNames()) this.changes.emit(host)
   }
 
   getMaxConcurrentPerNode(): number {
@@ -210,6 +213,20 @@ export class LoadManager {
     return !this.isAtCapacity(nodeHost)
   }
 
+  /** Background work can borrow a spare slot but must yield to real requests. */
+  async useSpareCapacity(host: string, signal: AbortSignal, work: (signal: AbortSignal) => Promise<void>): Promise<void> {
+    while (this.isAtCapacity(host)) await once(this.changes, host, { signal })
+    signal.throwIfAborted()
+    const preempt = new AbortController()
+    const check = () => { if (this.isAtCapacity(host)) preempt.abort() }
+    this.changes.on(host, check)
+    try {
+      await work(AbortSignal.any([signal, preempt.signal]))
+    } finally {
+      this.changes.off(host, check)
+    }
+  }
+
   incrementLoad(nodeHost: string): void {
     const current = this.getCurrentLoad(nodeHost)
     if (!this.unlimitedNodes.has(nodeHost) && current >= this.maxConcurrentPerNode) {
@@ -217,6 +234,7 @@ export class LoadManager {
     }
     const next = current + 1
     this.loads.set(nodeHost, next)
+    this.changes.emit(nodeHost)
     this.onNodeLoadChange?.(nodeHost, next)
     loadLogger.debug({ nodeHost, load: next }, 'Load incremented')
   }
@@ -229,6 +247,7 @@ export class LoadManager {
     } else {
       this.loads.set(nodeHost, next)
     }
+    this.changes.emit(nodeHost)
     this.onNodeLoadChange?.(nodeHost, next)
     loadLogger.debug({ nodeHost, load: next }, 'Load decremented')
   }
@@ -237,6 +256,7 @@ export class LoadManager {
     for (const nodeHost of this.loads.keys()) {
       if (!activeNodeHosts.has(nodeHost)) {
         this.loads.delete(nodeHost)
+        this.changes.emit(nodeHost)
         loadLogger.debug({ nodeHost }, 'Removed orphaned node from load map')
       }
     }

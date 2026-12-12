@@ -106,12 +106,15 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
           return
         }
 
-        // Native routes do their own analysis in the selector. Decision requests
-        // must always validate the model's capability and criteria limit.
+        // Decision requests must always validate capability and criteria limits.
         const cached = native || task === 'systemone' ? null :
           requestRouter.peekCachedRouting?.(reqBody) ?? requestRouter.peekSignalCache?.(reqBody)
         const endpointType = task === 'messages' ? 'chat' : task
-        const analysis = native || cached ? undefined : requestRouter.analyzeRequest(reqBody, endpointType)
+        const analysis = cached ? undefined : requestRouter.analyzeRequest(reqBody, endpointType)
+        if (analysis && task !== 'systemone' && task !== 'embeddings') {
+          analysis.native = native
+          if (native) analysis.isStreaming = reqBody.stream !== false
+        }
         history.startRequest({ requestId, endpointType, reqBody, analysis: analysis ?? {}, skipCapture: !!cached })
         history.registerAbortController(requestId, controller)
 
@@ -120,7 +123,7 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
           selectFn: body => requestRouter[route.select](body, signal, undefined, analysis),
         })
         if (!candidates) return
-        history.recordSelection(requestId, candidates)
+        history.recordSelection(requestId, candidates, analysis?.decision)
 
         const context = { ...deps, requestId, reqBody, endpoint, res, rawBody: raw }
         if (route.stream && (route.stream === 'ndjson' ? reqBody.stream !== false : reqBody.stream)) {

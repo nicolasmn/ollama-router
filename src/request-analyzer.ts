@@ -1,5 +1,7 @@
 // request-analyzer.ts - Analyzes incoming requests for capability requirements
 
+import type { Decision, Effort } from './reasoning.js'
+
 export type EndpointType =
   | 'chat'
   | 'completions'
@@ -21,6 +23,13 @@ export interface AnalysisResult {
   preferFast: boolean
   hasCodeSignals: boolean
   messageCount: number
+  native?: boolean
+  explicitContext?: number
+  contextTokens?: number
+  customTemplate?: boolean
+  decision?: Decision
+  effort?: Effort
+  clientThinking?: string | boolean
 }
 
 export interface MessagePart {
@@ -54,7 +63,7 @@ function stringifyContent(content: unknown): string {
     return (content as MessagePart[])
       .map((part) => {
         if (typeof part === 'string') return part
-        if (part?.type === 'text') return part.text || ''
+        if (part?.type === 'text' || part?.type === 'input_text' || part?.type === 'output_text') return part.text || ''
         return ''
       })
       .join(' ')
@@ -115,29 +124,55 @@ function countMatches(text: string, regex: RegExp): number {
   return matches ? matches.length : 0
 }
 
-interface ModalResult {
-  needsVision: boolean
-  needsAudio: boolean
-  totalText: string
-  userText: string
+type Body = Record<string, unknown>
+
+function inputMessages(body: Body): RequestMessage[] {
+  return (Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : []) as RequestMessage[]
 }
 
-function detectMultimodalNeeds(messages: RequestMessage[]): ModalResult {
-  let needsVision = false
-  let needsAudio = false
-  let totalText = ''
-  let userText = ''
+export function latestUserText(body: Body): string {
+  if (typeof body.prompt === 'string') return body.prompt
+  if (typeof body.input === 'string') return body.input
+  const messages = inputMessages(body)
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') return stringifyContent(messages[i].content)
+  }
+  return ''
+}
 
+// Count the full input but bound keyword matching to a small tail. Avoid joining
+// long conversation histories or serializing base64 image fields.
+function measureInput(body: Body, messages: RequestMessage[]) {
+  let chars = 0
+  let userText = ''
+  let needsAudio = false
   for (const msg of messages) {
     const content = msg?.content
-    if (messageHasImages(msg)) needsVision = true
     if (hasAudioContent(content)) needsAudio = true
-    const text = ' ' + stringifyContent(content)
-    totalText += text
-    if (msg?.role === 'user') userText += text
+    const text = stringifyContent(content)
+    chars += text.length + 16
+    if (msg?.role === 'user') userText = (userText + ' ' + text.slice(-4096)).slice(-4096)
+    if (msg?.tool_calls) chars += JSON.stringify(msg.tool_calls).length
+    if (typeof msg?.arguments === 'string') chars += msg.arguments.length
+    if (typeof msg?.output === 'string') chars += msg.output.length
+    if (Array.isArray(content)) {
+      for (const part of content) {
+        if (typeof part !== 'object' || !part) continue
+        if (part.type === 'tool_use' && part.input) chars += JSON.stringify(part.input).length
+        if (part.type === 'tool_result') chars += stringifyContent(part.content).length
+      }
+    }
   }
-
-  return { needsVision, needsAudio, totalText, userText }
+  const prompt = typeof body.prompt === 'string' ? body.prompt : typeof body.input === 'string' ? body.input : ''
+  if (prompt) {
+    chars += prompt.length
+    userText = prompt.slice(-4096)
+  }
+  for (const field of [body.system, body.instructions, body.suffix]) chars += stringifyContent(field).length
+  if (Array.isArray(body.tools) && body.tools.length) chars += JSON.stringify(body.tools).length
+  const schema = body.format ?? body.response_format
+  if (schema && typeof schema === 'object') chars += JSON.stringify(schema).length
+  return { estimatedInputTokens: Math.ceil(chars / 4), userText, needsAudio }
 }
 
 interface ComplexityFlags {
@@ -150,13 +185,11 @@ interface ComplexityFlags {
 }
 
 function deriveComplexityFlags(
-  totalText: string,
+  estimatedInputTokens: number,
   userText: string,
-  needsTools: boolean,
   maxOutputTokens: number,
   messageCount: number,
 ): ComplexityFlags {
-  const estimatedInputTokens = estimateTokens(totalText)
   const estimatedUserTokens = estimateTokens(userText)
   const hasReasoningSignals = REASONING_SIGNALS.test(userText)
   const hasCodeSignals = CODE_SIGNALS.test(userText)
@@ -223,53 +256,35 @@ export class RequestAnalyzer {
       }
     }
 
-    const messages: RequestMessage[] = Array.isArray(reqBody?.messages)
-      ? (reqBody.messages as RequestMessage[])
-      : []
-    const isStreaming = Boolean(reqBody?.stream)
-    const maxOutputTokens =
-      Number(
-        (reqBody?.max_completion_tokens as number) ??
-          (reqBody?.max_tokens as number),
-      ) || 0
-    const needsTools =
-      Array.isArray(reqBody?.tools) &&
-      (reqBody.tools as unknown[]).length > 0
-
-    let needsVision = false
-    let needsAudio = false
-    let totalText: string
-    let userText: string
-
-    if (endpointType === 'completions') {
-      totalText = typeof reqBody?.prompt === 'string' ? reqBody.prompt : ''
-      userText = totalText
-    } else {
-      const modal = detectMultimodalNeeds(messages)
-      needsVision = modal.needsVision || bodyHasImages(reqBody)
-      needsAudio = modal.needsAudio
-      totalText = modal.totalText
-      userText = modal.userText
-    }
-
-    const { estimatedInputTokens, hasCodeSignals, preferReasoning, preferFast } =
-      deriveComplexityFlags(
-        totalText,
-        userText,
-        needsTools,
-        maxOutputTokens,
-        messages.length,
-      )
+    const messages = inputMessages(reqBody)
+    const options = reqBody.options as Body | undefined
+    const limit = Number(reqBody.max_completion_tokens ?? reqBody.max_tokens ?? reqBody.max_output_tokens ?? options?.num_predict)
+    const maxOutputTokens = Number.isFinite(limit) && limit > 0 ? limit : 0
+    const effort = reqBody.think ?? reqBody.reasoning_effort ?? (reqBody.reasoning as Body)?.effort ??
+      (reqBody.output_config as Body)?.effort ?? (reqBody.thinking as Body)?.type
+    const needsTools = Array.isArray(reqBody.tools) && reqBody.tools.length > 0
+    const measured = measureInput(reqBody, messages)
+    const { userText, needsAudio } = measured
+    // Native generate prepends these token IDs to the rendered prompt.
+    const generate = endpointType === 'generate'
+    const contextTokens = generate && Array.isArray(reqBody.context) ? reqBody.context.length : 0
+    const estimatedInputTokens = contextTokens + measured.estimatedInputTokens
+    const { hasCodeSignals, preferReasoning, preferFast } =
+      deriveComplexityFlags(estimatedInputTokens, userText, maxOutputTokens, messages.length)
 
     return {
       endpointType,
       needsEmbeddings: false,
-      needsVision,
+      needsVision: bodyHasImages(reqBody),
+      clientThinking: typeof effort === 'string' || typeof effort === 'boolean' ? effort : undefined,
+      ...(contextTokens ? { contextTokens } : {}),
+      ...(generate && reqBody.template ? { customTemplate: true } : {}),
+      explicitContext: options && Object.hasOwn(options, 'num_ctx') ? Number(options.num_ctx) || 0 : undefined,
       needsAudio,
       needsTools,
       estimatedInputTokens,
       maxOutputTokens,
-      isStreaming,
+      isStreaming: Boolean(reqBody.stream),
       preferReasoning,
       preferFast,
       hasCodeSignals,
