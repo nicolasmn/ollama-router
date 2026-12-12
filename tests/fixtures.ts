@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { AdminAuth } from '../src/admin-auth.js'
 import http from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -52,4 +57,15 @@ export function postJson(base: string, path: string, body: unknown, headers: Rec
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
   })
+}
+
+/** Route-level tests use a real session without hashing a new password per case. */
+export function adminFixture() {
+  const directory = mkdtempSync(join(tmpdir(), 'router-admin-'))
+  const file = join(directory, 'auth.json')
+  const hash = createHash('sha256').update('test-secret').digest('hex')
+  writeFileSync(file, JSON.stringify({
+    salt: 'fixture', passwordHash: '0'.repeat(64), sessions: [{ hash, expires: Date.now() + 60000 }],
+  }))
+  return { auth: new AdminAuth(file), file, dispose: () => rmSync(directory, { recursive: true, force: true }) }
 }

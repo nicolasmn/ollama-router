@@ -71,6 +71,16 @@ class DashboardNavigation extends LitElement {
     }
   }
 
+  async logout() {
+    try {
+      const response = await fetch('/admin/security/logout', { method: 'POST' })
+      if (response.ok || response.status === 403) location.reload()
+      else throw new Error()
+    } catch {
+      window.alert('Sign out failed. Please try again.')
+    }
+  }
+
   render() {
     const settingsOpen = this.section != null
     const primary = html`<nav class="header-nav" aria-label="Main navigation">
@@ -78,6 +88,7 @@ class DashboardNavigation extends LitElement {
         aria-current=${settingsOpen ? nothing : 'page'}>Dashboard</a>
       <a class="nav-tab ${settingsOpen ? 'active' : ''}" href="#settings"
         aria-current=${settingsOpen ? 'page' : nothing}>Settings</a>
+      <button class="nav-tab" @click=${this.logout}>Sign out</button>
     </nav>`
     if (!this.mobile) return html`${primary}${settingsOpen ? this.scanControls : nothing}`
 

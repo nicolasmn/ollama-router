@@ -8,7 +8,10 @@ import { DiscoveryManager, DEFAULT_SCAN_INTERVAL_ACTIVE } from './discovery-mana
 import { disabledModelsStore, LoadManager } from './routing-state.js'
 import { RequestHistoryManager } from './request-history.js'
 import { RequestRouter } from './request-router.js'
-import { randomBytes } from 'node:crypto'
+import type { Policy } from './hooks/actions.js'
+import { HookService } from './hooks/service.js'
+import { AdminAuth } from './admin-auth.js'
+import { authentication, requireAdmin } from './routes/auth.js'
 import { readFileSync } from 'node:fs'
 import { setupInferenceRoutes } from './routes/inference.js'
 import { createAdminRouter, healthHandler, WsManager, type DashboardSettingsDeps } from './routes/admin.js'
@@ -26,6 +29,7 @@ import {
 import { cloudUsageStore } from './cloud-usage.js'
 
 const DASHBOARD_HTML = readFileSync(join(import.meta.dirname, 'dashboard', 'index.html'), 'utf8')
+const LOGIN_HTML = readFileSync(join(import.meta.dirname, 'dashboard', 'login.html'), 'utf8')
 const logger = createLogger('app')
 
 export interface AppConfig {
@@ -37,6 +41,8 @@ export interface AppConfig {
   networkScanInterval: number
   metricsFile?: string | null
   settingsFile?: string
+  authFile?: string
+  hookPolicy?: Policy
 }
 
 export interface AppManagers {
@@ -45,6 +51,7 @@ export interface AppManagers {
   requests: RequestHistoryManager
   router: RequestRouter
   ws: WsManager
+  hooks: HookService
 }
 
 export interface AppResult {
@@ -115,14 +122,24 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
     logger.info('Cloud usage polling started')
   }
 
+  const dataDir = dirname(config.metricsFile || METRICS_FILE)
+  const hooks = new HookService(join(dataDir, 'hooks.json'), config.hookPolicy ?? {
+    directory: process.env.HOOKS_DIR || './hooks',
+    origins: (process.env.HOOKS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean),
+  })
+  let initialized = false
   discoveryManager.setInventoryUpdateHandler((inventory) => {
     const activeNodeHosts = new Set(inventory.keys())
     loadManager.cleanupOrphanedNodes(activeNodeHosts)
+    if (initialized) hooks.observe(inventory)
   })
 
   const requestRouter = new RequestRouter(discoveryManager, loadManager)
   const requestHistoryManager = new RequestHistoryManager()
+  const auth = new AdminAuth(config.authFile ?? join(dataDir, 'admin-auth.json'))
+  if (!auth.configured) logger.warn('Dashboard locked. Set the administrator password with npm run admin:password.')
   const settings = new RouterSettingsStore({
+    allowLanHttp: auth.allowLanHttp,
     maxConcurrentPerNode: config.maxConcurrentPerNode,
     fallbackToAuto: ROUTER_FALLBACK_TO_AUTO,
     inferenceTimeout: INFERENCE_TIMEOUT,
@@ -130,7 +147,8 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
     autoDiscover: config.autoDiscover,
     networkScanInterval: config.networkScanInterval,
     networkScanIntervalActive: DEFAULT_SCAN_INTERVAL_ACTIVE,
-  }, config.settingsFile ?? join(dirname(config.metricsFile || METRICS_FILE), 'router-settings.json'), (values) => {
+  }, config.settingsFile ?? join(dataDir, 'router-settings.json'), (values) => {
+    auth.allowLanHttp = values.allowLanHttp
     loadManager.setMaxConcurrentPerNode(values.maxConcurrentPerNode)
     discoveryManager.configureDiscovery(values)
     requestRouter.setFallbackToAuto(values.fallbackToAuto)
@@ -150,6 +168,8 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
           'No reachable nodes found after discovery — will retry on next probe interval',
         )
       }
+      initialized = true
+      hooks.observe(discoveryManager.getNodes())
       discoveryManager.startPeriodicProbe()
     })
     .catch((err: Error) =>
@@ -167,6 +187,11 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
   // Body parsing is handled per-route (readJsonBody) so large bodies aren't
   // buffered by a global middleware before the router can check its cache.
   const dashboard = join(import.meta.dirname, 'dashboard')
+  for (const asset of ['logo.svg', 'favicon.svg', 'styles.css', 'login.js']) {
+    app.get('/login/' + asset, (_req, res) => res.sendFile(join(dashboard, asset)))
+  }
+  app.use('/login/styles', express.static(join(dashboard, 'styles')))
+  app.use('/dashboard-assets', requireAdmin(auth))
   if (import.meta.filename.endsWith('.ts')) {
     // npm run dev rebuilds CSS on edit. Direct tsx runs read the source sheets.
     const watchingBundles = process.env.npm_lifecycle_event === 'dev'
@@ -194,10 +219,13 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
         cloudConfigured: discoveryManager.getCloudInfo().configured,
       },
     },
+    auth,
+    hooks,
   )
 
   const server = http.createServer(app)
   const wsManager = new WsManager({
+    auth,
     server,
     discoveryManager,
     loadManager,
@@ -212,6 +240,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
       requests: requestHistoryManager,
       router: requestRouter,
       ws: wsManager,
+      hooks,
     },
   }
 }
@@ -230,21 +259,19 @@ export function createRoutes(
   requestRouter: RequestRouter,
   requestHistoryManager: RequestHistoryManager,
   settings?: DashboardSettingsDeps,
+  auth = new AdminAuth(join(dirname(METRICS_FILE), 'admin-auth.json')),
+  hooks?: HookService,
 ): void {
   if (settings) app.locals.routerSettings = settings.store
 
-  // Per-process secret gating the privacy-sensitive request detail endpoint.
-  // Handed to browsers as an HttpOnly SameSite=Strict cookie with the
-  // dashboard page; same-origin fetches include it automatically.
-  const dashboardSecret = randomBytes(32).toString('hex')
-
-  app.get('/', (_req, res) => {
-    res.cookie('dashboard_token', dashboardSecret, {
-      httpOnly: true,
-      sameSite: 'strict',
-    })
-    res.setHeader('Content-Type', 'text/html')
-    res.send(DASHBOARD_HTML)
+  app.post('/login', express.json({ limit: '4kb' }), authentication(auth))
+  app.get('/', (req, res) => {
+    res.set({ 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY' })
+    if (!auth.allowedOrigin(req)) {
+      res.status(403).type('text').send('Use HTTPS or localhost. Direct HTTP on a trusted LAN must be enabled in Settings → Security or with ADMIN_ALLOW_LAN_HTTP=true.')
+      return
+    }
+    res.type('html').send(auth.authorized(req) ? DASHBOARD_HTML : LOGIN_HTML)
   })
 
   // Health at root level — used by load balancers and orchestrators
@@ -262,7 +289,8 @@ export function createRoutes(
       discoveryManager,
       loadManager,
       requestHistoryManager,
-      dashboardSecret,
+      auth,
+      hooks,
       settings,
     }),
   )

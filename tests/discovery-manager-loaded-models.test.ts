@@ -1,7 +1,7 @@
 // Probe integration: /api/ps populates per-node loaded-model state and learned
 // footprints, a failing /api/ps leaves the node reachable, and /admin/inventory
 // exposes it all.
-import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals'
+import { describe, it, expect, jest, beforeEach, afterEach, afterAll } from '@jest/globals'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,9 +16,10 @@ const { RequestHistoryManager } = await import('../src/request-history.js')
 const { createAdminRouter } = await import('../src/routes/admin.js')
 const { parseNodeMemoryGb } = await import('../src/config.js')
 const { default: express } = await import('express')
-const { listen, close, serverUrl } = await import('./fixtures.js')
+const { adminFixture, listen, close, serverUrl } = await import('./fixtures.js')
 const { NodeInfo, ModelInfo, ModelProfile } = await import('../src/models.js')
 const { computeEvictionSignal, FOOTPRINT_DISK_FACTOR } = await import('../src/routing-score.js')
+const { changes, snapshot } = await import('../src/hooks/events.js')
 
 const GB = 1024 ** 3
 const HOST = 'http://127.0.0.1:11434'
@@ -59,6 +60,35 @@ function makeDm() {
 
 describe('DiscoveryManager — /api/ps probing', () => {
   beforeEach(() => { mockRequest.mockReset() })
+
+  it('keeps the last known capabilities across a failed digest refresh and retries only unresolved profiles', async () => {
+    let digest = 'first'
+    let lookups = 0
+    mockRequest.mockImplementation(async (url: string) => {
+      if (url.endsWith('/api/tags')) return reply(200, { models: [{ name: 'demo', digest }] })
+      if (url.endsWith('/api/show')) {
+        lookups++
+        if (lookups === 2) return reply(503, {})
+        return reply(200, { capabilities: lookups === 1 ? ['embedding'] : ['embedding', 'vision'] })
+      }
+      return reply(200, { models: [] })
+    })
+    const dm = makeDm()
+    const model = () => dm.inventory.get(HOST)!.models.get('demo')!
+    await dm.performProbe()
+    const initial = snapshot(dm.inventory)
+    digest = 'replacement'
+    await dm.performProbe()
+    const updated = snapshot(dm.inventory)
+    expect(changes(initial, updated)).toMatchObject([{ type: 'model.updated', digest }])
+    expect(model().profile.isChatCapable).toBe(false)
+    expect(updated.nodes[0].models[0].capabilities).toEqual(['embedding'])
+    await dm.performProbe()
+    expect(model().profile.supportsVision).toBe(true)
+    expect(changes(updated, snapshot(dm.inventory))).toEqual([])
+    await dm.performProbe()
+    expect(lookups).toBe(3)
+  })
 
   it('stores loaded models and learns the measured footprint', async () => {
     mockUpstream(() => reply(200, psBody))
@@ -233,13 +263,13 @@ describe('GET /admin/inventory — loaded-model state', () => {
         discoveryManager: dm,
         loadManager: new LoadManager({ maxConcurrentPerNode: 3 }),
         requestHistoryManager: new RequestHistoryManager(),
-        dashboardSecret: 'test-secret',
+        auth: admin.auth,
       }),
     )
     const server = await listen(app)
     try {
       const response = await fetch(serverUrl(server) + '/admin/inventory', {
-        headers: { Cookie: 'dashboard_token=test-secret' },
+        headers: { Cookie: 'router_session=test-secret' },
       })
       const data = await response.json()
       const node = data.nodes[HOST]
@@ -259,3 +289,6 @@ describe('GET /admin/inventory — loaded-model state', () => {
     }
   })
 })
+
+const admin = adminFixture()
+afterAll(admin.dispose)

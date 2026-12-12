@@ -13,6 +13,7 @@ import {
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
+import { parseEnv } from 'node:util'
 import { cac } from 'cac'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -56,6 +57,7 @@ Type=simple
 User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${INSTALL_DIR}
+Environment=HOOKS_DIR=${DATA_DIR}/hooks
 EnvironmentFile=${ENV_FILE}
 ExecStart=/usr/bin/env node ${INSTALL_DIR}/dist/index.js
 Restart=always
@@ -161,7 +163,7 @@ function deployFiles() {
 
   // 2. Prepare install directories
   mkdirSync(`${INSTALL_DIR}/dist/src`, { recursive: true })
-  mkdirSync(DATA_DIR, { recursive: true })
+  mkdirSync(`${DATA_DIR}/hooks`, { recursive: true })
 
   // 3. Sync the complete build, including dashboard assets
   run('rsync', [
@@ -228,6 +230,7 @@ function register() {
   console.log(`Logs:           journalctl -u ${APP_NAME} -f`)
   console.log(`Health:         curl http://127.0.0.1:8000/health`)
   console.log(`Configuration:  ${ENV_FILE}`)
+  console.log('Set admin password with sudo node scripts/service.js password')
 }
 
 function update() {
@@ -377,6 +380,16 @@ cli.command('register', 'register and start the systemd service').action(() => {
 // Backwards-compatible alias
 cli.command('install', 'alias for register').action(() => {
   register()
+})
+
+cli.command('password', 'set or reset the admin password').action(() => {
+  assertRoot()
+  assertRegistered()
+  const env = parseEnv(readFileSync(ENV_FILE, 'utf8'))
+  process.chdir(INSTALL_DIR)
+  run('runuser', ['-u', APP_USER, '--', 'env',
+    `METRICS_FILE=${env.METRICS_FILE || './data/model-metrics.json'}`,
+    'node', 'dist/src/admin-password.js'])
 })
 
 cli.command('start', 'start the systemd service').action(() => {

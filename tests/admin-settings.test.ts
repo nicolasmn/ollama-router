@@ -1,3 +1,4 @@
+import { adminFixture } from './fixtures.js'
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -7,6 +8,7 @@ import { join } from 'node:path'
 import { createApp, type AppResult } from '../src/app.js'
 
 describe('dashboard settings', () => {
+  let admin: ReturnType<typeof adminFixture>
   let directory: string
   let application: AppResult
   let url: string
@@ -16,15 +18,13 @@ describe('dashboard settings', () => {
   async function start() {
     application = await createApp({
       ollamaNodes: [], autoDiscover: false, port: 0, discoveryInterval: 15000,
-      networkScanInterval: 60000, maxConcurrentPerNode: 3, settingsFile,
+      networkScanInterval: 60000, maxConcurrentPerNode: 3, settingsFile, authFile: admin.file, metricsFile: join(directory, 'metrics.json'),
     })
     application.server.listen(0, '127.0.0.1')
     await once(application.server, 'listening')
     const { port } = application.server.address() as AddressInfo
     const base = `http://127.0.0.1:${port}`
-    const dashboard = await fetch(base)
-    cookie = dashboard.headers.get('set-cookie')!.split(';')[0]
-    await dashboard.text()
+    cookie = 'router_session=test-secret'
     url = base + '/admin/settings'
   }
 
@@ -39,12 +39,14 @@ describe('dashboard settings', () => {
   })
 
   beforeEach(async () => {
+    admin = adminFixture()
     directory = mkdtempSync(join(tmpdir(), 'ollama-router-settings-'))
     settingsFile = join(directory, 'router-settings.json')
     await start()
   })
 
   afterEach(async () => {
+    admin.dispose()
     await stop()
     rmSync(directory, { recursive: true, force: true })
   })
@@ -53,7 +55,7 @@ describe('dashboard settings', () => {
     expect((await fetch(url)).status).toBe(403)
     expect((await fetch(url, { method: 'PATCH' })).status).toBe(403)
     for (const input of [
-      { maxConcurrentPerNode: 0 }, { fallbackToAuto: 'false' }, { inferenceTimeout: -1 },
+      { maxConcurrentPerNode: 0 }, { fallbackToAuto: 'false' }, { allowLanHttp: 'true' }, { inferenceTimeout: -1 },
       { maxConcurrentPerNode: 8, OLLAMA_CLOUD_API_KEY: 'example' }, { discoveryInterval: 2 ** 31 },
     ]) {
       expect((await patch(input)).status).toBe(400)
@@ -65,7 +67,7 @@ describe('dashboard settings', () => {
   })
 
   it('applies edits live, reloads overrides at startup, and restores defaults', async () => {
-    const edits = { autoDiscover: false, networkScanInterval: 7000, maxConcurrentPerNode: 1, inferenceTimeout: 0 }
+    const edits = { allowLanHttp: true, autoDiscover: false, networkScanInterval: 7000, maxConcurrentPerNode: 1, inferenceTimeout: 0 }
     const { load, discovery } = application.managers
     load.incrementLoad('node')
     const response = await patch(edits)

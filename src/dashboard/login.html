@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sign in · Ollama Router</title>
+    <link rel="icon" href="/login/favicon.svg">
+    <link rel="stylesheet" href="/login/styles.css">
+    <script type="module" src="/login/login.js"></script>
+  </head>
+  <body class="login-page">
+    <form class="panel login-panel security-fields" method="post" action="/login">
+      <div class="logo"><img src="/login/logo.svg" width="32" height="32" alt="">Ollama Router</div>
+      <h1>Administrator sign in</h1>
+      <input type="hidden" name="username" value="admin" autocomplete="username">
+      <label>Password<input type="password" name="password" required autofocus autocomplete="current-password"></label>
+      <button class="settings-button settings-primary">Sign in</button>
+      <p role="alert"></p>
+    </form>
+  </body>
+</html>

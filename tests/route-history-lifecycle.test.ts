@@ -1,4 +1,4 @@
-import { postJson, listen, close, serverUrl, makeDiscovery, startServer } from './fixtures.js'
+import { adminFixture, postJson, listen, close, serverUrl, makeDiscovery, startServer } from './fixtures.js'
 import { describe, it, expect, beforeEach, jest, beforeAll, afterAll } from '@jest/globals'
 import http from 'node:http'
 import express from 'express'
@@ -304,7 +304,7 @@ describe('Route history lifecycle — finishRequest on early exit', () => {
 
 
 async function get(server: http.Server, path: string, token?: string) {
-  const res = await fetch(serverUrl(server) + path, { headers: token ? { Cookie: `dashboard_token=${token}` } : {} })
+  const res = await fetch(serverUrl(server) + path, { headers: token ? { Cookie: `router_session=${token}` } : {} })
   return { status: res.status, data: await res.json() }
 }
 
@@ -312,7 +312,6 @@ function makeServer(
   discovery: DiscoveryManager,
   loadManager: LoadManager,
   history: RequestHistoryManager,
-  dashboardSecret = 'test-secret',
 ): Promise<http.Server> {
   const app = express()
   app.use(express.json())
@@ -322,7 +321,7 @@ function makeServer(
       discoveryManager: discovery,
       loadManager,
       requestHistoryManager: history,
-      dashboardSecret,
+      auth: admin.auth,
     }),
   )
   return listen(app)
@@ -354,7 +353,7 @@ describe('admin request detail endpoint', () => {
     await close(server)
   })
 
-  it('rejects clients without valid dashboard_token cookie (privacy gate)', async () => {
+  it('rejects clients without valid router_session cookie (privacy gate)', async () => {
     const discovery = new DiscoveryManager({ ollamaNodes: [] })
     const history = new RequestHistoryManager()
     const server = await makeServer(discovery, new LoadManager({ maxConcurrentPerNode: 4 }), history)
@@ -444,7 +443,7 @@ function makeAudioApp(
       discoveryManager: discovery,
       loadManager,
       requestHistoryManager: history,
-      dashboardSecret: 'test-secret',
+      auth: admin.auth,
     }),
   )
   return app
@@ -542,7 +541,7 @@ describe('audio routes — history, capture, and auto-fast routing', () => {
     expect(entry!.selectedNode).toBe(upstreamBase)
     expect(entry!.responseStatus).toBe(200)
 
-    const audio = await fetch(`${routerBase}/admin/audio/${entry!.requestId}`, { headers: { Cookie: 'dashboard_token=test-secret' } })
+    const audio = await fetch(`${routerBase}/admin/audio/${entry!.requestId}`, { headers: { Cookie: 'router_session=test-secret' } })
     expect(audio.status).toBe(200)
     expect(Buffer.from(await audio.arrayBuffer())).toEqual(wavBytes)
 
@@ -609,3 +608,6 @@ describe('audio routes — history, capture, and auto-fast routing', () => {
     expect(entry!.selectedModel).toBe(SPEECH_MODEL)
   })
 })
+
+const admin = adminFixture()
+afterAll(admin.dispose)

@@ -9,3 +9,5 @@ coverage/
 data/
 dist/
 .playwright-mcp/
+/hooks/
+/examples/model-catalog.json

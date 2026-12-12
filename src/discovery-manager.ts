@@ -57,6 +57,10 @@ export class DiscoveryManager {
   private discoveryInterval: number
   networkScanInterval: number
   networkScanIntervalActive: number
+  private probing?: Promise<void>
+  private probeAgain = false
+  private nodeProbes = new Map<string, Promise<void>>()
+  private pendingProfiles = new WeakSet<ModelInfo>()
   private inventoryUpdateHandler: ((inventory: Map<string, NodeInfo>) => void) | null
   private _pendingMetrics: Map<string, Map<string, PersistedModelMetrics>> | null
   private cloudUrl: string
@@ -158,6 +162,7 @@ export class DiscoveryManager {
     await Promise.allSettled(
       newModels.map(async (modelName) => {
         const profile = await this._fetchCloudProfile(modelName)
+        if (!this.cloudModels.includes(modelName)) return
         const modelInfo = new ModelInfo(modelName, profile.architecture || '', 0, profile)
         modelInfo.lastSeen = Date.now()
         node.models.set(modelName, modelInfo)
@@ -173,7 +178,10 @@ export class DiscoveryManager {
     if (this.cloudModels.includes(name)) return
     ;(this.cloudModels as string[]).push(name)
     this.registerCloudNode()
-      .then(() => this.persistMetrics())
+      .then(() => {
+        this.persistMetrics()
+        this.notifyInventory()
+      })
       .catch((err: Error) => logger.warn({ err: err.message }, 'addCloudModel registerCloudNode failed'))
   }
 
@@ -183,6 +191,7 @@ export class DiscoveryManager {
     ;(this.cloudModels as string[]).splice(idx, 1)
     const node = this.inventory.get(this.cloudUrl)
     if (node) node.models.delete(name)
+    this.notifyInventory()
     this.persistMetrics()
     logger.info({ cloudUrl: this.cloudUrl, models: this.cloudModels }, 'Cloud node registered')
     return true
@@ -387,6 +396,7 @@ export class DiscoveryManager {
   removeNode(host: string): boolean {
     if (!this.inventory.has(host)) return false
     this.inventory.delete(host)
+    this.notifyInventory()
     logger.info({ host }, 'Node manually removed from inventory')
     this.persistMetrics()
     return true
@@ -452,11 +462,17 @@ export class DiscoveryManager {
     logger.info('Starting network scan')
     try {
       const found = await this.scanner.scanLocalNetwork()
+      const added: string[] = []
       for (const host of found) {
         if (!this.inventory.has(host)) {
+          added.push(host)
           logger.info({ host }, 'Discovered new node')
           this.inventory.set(host, new NodeInfo(host))
         }
+      }
+      if (added.length) {
+        await Promise.allSettled(added.map(host => this._probeNode(host)))
+        this.notifyInventory()
       }
       this._lastScanMs = Date.now()
       logger.info({ found: found.length }, 'Network scan complete')
@@ -469,7 +485,29 @@ export class DiscoveryManager {
     }
   }
 
-  async performProbe(options: { skipPersist?: boolean } = {}): Promise<void> {
+  notifyInventory(): void {
+    if (!this.probing) this.inventoryUpdateHandler?.(this.inventory)
+  }
+
+  // Coalesce bursts of successful model writes into a single follow-up cycle.
+  refreshAfterMutation(): void {
+    if (!this.inventoryUpdateHandler) return
+    if (this.probing) this.probeAgain = true
+    else void this.performProbe().catch(() => logger.warn('Model inventory refresh failed'))
+  }
+
+  performProbe(options: { skipPersist?: boolean } = {}): Promise<void> {
+    this.probing ??= this.probeInventory(options).finally(() => {
+      this.probing = undefined
+      if (this.probeAgain) {
+        this.probeAgain = false
+        this.refreshAfterMutation()
+      }
+    })
+    return this.probing
+  }
+
+  private async probeInventory(options: { skipPersist?: boolean }): Promise<void> {
     const probes = Array.from(this.inventory.entries())
       .filter(([, node]) => !node.cloud)
       .map(([host]) =>
@@ -480,7 +518,15 @@ export class DiscoveryManager {
     if (!options.skipPersist) this.persistMetrics()
   }
 
-  private async _probeNode(host: string): Promise<void> {
+  private _probeNode(host: string): Promise<void> {
+    const current = this.nodeProbes.get(host)
+    if (current) return current
+    const probe = this.probeNode(host).finally(() => this.nodeProbes.delete(host))
+    this.nodeProbes.set(host, probe)
+    return probe
+  }
+
+  private async probeNode(host: string): Promise<void> {
     const node = this.inventory.get(host)
     if (!node) return
     try {
@@ -495,7 +541,10 @@ export class DiscoveryManager {
         return
       }
       const tagsData = (await tagsResp.body.json()) as { models?: Array<Record<string, unknown>> }
-      const apiModels = tagsData.models ?? []
+      const apiModels = tagsData.models
+      if (!Array.isArray(apiModels) || !apiModels.every(model => typeof model?.name === 'string' && model.name)) {
+        throw new Error('Invalid model inventory')
+      }
 
       this._probeFailures.delete(host)
       node.reachable = true
@@ -514,50 +563,48 @@ export class DiscoveryManager {
         // ARP lookup failure is non-fatal
       }
 
-      const seenNames = new Set<string>()
-      const newModelNames: string[] = []
+      const next = new Map<string, ModelInfo>()
+      const profilesToFetch: ModelInfo[] = []
       for (const raw of apiModels) {
         const name = raw.name as string
-        seenNames.add(name)
-        if (!node.models.has(name)) {
-          const details = (raw.details ?? {}) as Record<string, unknown>
-          node.models.set(name, new ModelInfo(
-            name,
-            (details.family as string) ?? '',
-            (raw.size as number) ?? 0,
-            new ModelProfile(),
-          ))
-          newModelNames.push(name)
-        }
-        node.models.get(name)!.lastSeen = Date.now()
+        const old = node.models.get(name)
+        const digest = typeof raw.digest === 'string' && raw.digest ? raw.digest : old?.digest
+        const replaced = old?.digest && digest && old.digest !== digest
+        const details = (raw.details ?? {}) as Record<string, unknown>
+        // Keep the last confirmed capabilities until /api/show describes the new digest.
+        const model = old && !replaced ? old : new ModelInfo(
+          name, (details.family as string) ?? '', (raw.size as number) ?? 0, old?.profile ?? new ModelProfile(),
+        )
+        model.digest = digest
+        model.lastSeen = Date.now()
+        next.set(name, model)
+        if (!old || replaced) this.pendingProfiles.add(model)
+        if (this.pendingProfiles.has(model)) profilesToFetch.push(model)
       }
-      if (newModelNames.length > 0) {
-        await Promise.allSettled(newModelNames.map(async (name) => {
+      if (profilesToFetch.length > 0) {
+        await Promise.allSettled(profilesToFetch.map(async model => {
           try {
             const showResp = await request(`${host}/api/show`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name }),
+              body: JSON.stringify({ name: model.name }),
               headersTimeout: PROBE_HEADERS_TIMEOUT,
               bodyTimeout: MODEL_SHOW_BODY_TIMEOUT,
             })
             if (showResp.statusCode === 200) {
               const showData = await showResp.body.json()
-              const profile = this.buildModelProfile(showData)
-              const model = node.models.get(name)
-              if (model) {
-                model.profile = profile
-                if (!model.family && profile.architecture) model.family = profile.architecture
-              }
+              if (!showData || typeof showData !== 'object' || Array.isArray(showData) || 'error' in showData) return
+              model.profile = this.buildModelProfile(showData)
+              if (!model.family && model.profile.architecture) model.family = model.profile.architecture
+              this.pendingProfiles.delete(model)
             } else {
               await showResp.body.dump()
             }
-          } catch { /* keep default profile */ }
+          } catch { /* Retry this profile on the next successful tags probe. */ }
         }))
       }
-      for (const name of node.models.keys()) {
-        if (!seenNames.has(name)) node.models.delete(name)
-      }
+      // Publish a complete node snapshot only after capability lookups have settled.
+      node.models = next
       await this._probeLoadedModels(host, node)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown probe failure'
@@ -750,7 +797,7 @@ export class DiscoveryManager {
           clearInterval(timer)
           this._wakeProbes.delete(nodeHost)
           logger.info({ nodeHost }, 'Node came back online after WoL — starting keep-alive')
-          this.inventoryUpdateHandler?.(this.inventory)
+          this.notifyInventory()
           this._startKeepAlive(nodeHost)
         }
       } catch {
@@ -777,6 +824,7 @@ export class DiscoveryManager {
         return
       }
       await this._probeNode(nodeHost).catch(() => {})
+      this.notifyInventory()
     }, KEEP_ALIVE_INTERVAL_MS)
     this._keepAliveTimers.set(nodeHost, timer)
   }
@@ -796,6 +844,7 @@ export class DiscoveryManager {
       for (const [name, freshModel] of freshNode.models) {
         const existingModel = existing.models.get(name)
         if (existingModel) {
+          freshModel.digest ??= existingModel.digest
           freshModel.recentLatency = existingModel.recentLatency
           freshModel.recentTps = existingModel.recentTps
           freshModel.recentTtft = existingModel.recentTtft
@@ -809,6 +858,7 @@ export class DiscoveryManager {
       }
       this.inventory.set(host, freshNode)
     }
+    this.notifyInventory()
   }
 
   updateModelMetrics(
