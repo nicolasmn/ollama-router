@@ -87,6 +87,21 @@ describe('dashboard settings', () => {
     expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toEqual({})
   })
 
+  it('applies settings while background work is waiting for capacity', async () => {
+    const { load, discovery } = application.managers
+    load.setMaxConcurrentPerNode(1)
+    load.incrementLoad('node')
+    let started = false
+    const queued = load.useSpareCapacity('node', AbortSignal.timeout(5000), async () => { started = true })
+    const edits = { maxConcurrentPerNode: 2, networkScanInterval: 7000 }
+    const response = await patch(edits)
+    await queued
+    expect(response.status).toBe(200)
+    expect(started).toBe(true)
+    expect(discovery.networkScanInterval).toBe(7000)
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject(edits)
+  })
+
   it('retains the running configuration when a save fails', async () => {
     // Replace the parent directory with a file so a write fails even when tests run as root.
     rmSync(directory, { recursive: true })

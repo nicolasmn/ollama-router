@@ -1,5 +1,6 @@
 import type { Application } from 'express'
 import { createLogger } from '../logger.js'
+import { isNativeGeneration } from '../reasoning.js'
 import type { RouteDeps } from '../app.js'
 import {
   handleSelectionError,
@@ -85,7 +86,7 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
   const { requestRouter, requestHistoryManager: history } = deps
   for (const route of routes) {
     const { task, endpoint } = route
-    const native = endpoint.startsWith('/api/')
+    const native = isNativeGeneration(endpoint)
     const label = task[0].toUpperCase() + task.slice(1)
     const logger = createLogger(native ? 'ollama' : task)
     const selectionErrorMessage = native ? `${endpoint} model selection failed` : `${label} model selection error`

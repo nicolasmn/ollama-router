@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from '@jest/globals'
+import { afterEach, describe, expect, it, jest } from '@jest/globals'
 import express from 'express'
 import type { Server } from 'node:http'
 import { createRoutes } from '../src/app.js'
-import { ModelProfile, type ModelProfileData } from '../src/models.js'
+import { ModelProfile, observeLoadedSnapshot, type ModelProfileData } from '../src/models.js'
 import { RequestRouter } from '../src/request-router.js'
 import { RequestHistoryManager } from '../src/request-history.js'
 import { LoadManager, disabledModelsStore, forceModelStore } from '../src/routing-state.js'
@@ -122,6 +122,39 @@ describe('reasoning controls', () => {
     await send('/v1/chat/completions', { messages, reasoning: { effort: 'medium' } })
     await send('/v1/messages', { messages, max_tokens: 2048, thinking: { type: 'enabled', budget_tokens: 1024 } })
     await send('/v1/messages', { messages, max_tokens: 2048, output_config: { effort: 'high' } })
+  })
+
+  it('treats null effort fields as omitted and preserves explicit switches', async () => {
+    const upstream = express().use(express.json())
+    upstream.post('/api/embed', (_req, res) => { res.json({ embeddings: [...references, [0, 1]] }) })
+    upstream.post(['/api/chat', '/v1/chat/completions', '/v1/responses', '/v1/messages'], (req, res) => { res.json(req.body) })
+    const { base, router } = await route(upstream, { chat: named, [embedder]: embedding })
+    router.configureTuning({ ...tuningDefaults, adaptiveReasoning: true, decisionTimeout: 2000 })
+    const send = (path: string, fields: object) => postJson(base, path, {
+      model: 'auto-fast', stream: false, ...fields,
+    }).then(response => response.json())
+    expect(await send('/api/chat', { messages, think: null })).toMatchObject({ think: 'low' })
+    expect(await send('/v1/chat/completions', { messages, reasoning_effort: null })).toMatchObject({ reasoning_effort: 'low' })
+    expect(await send('/v1/responses', { input: 'Hi', reasoning: { effort: null, summary: 'auto' } }))
+      .toMatchObject({ reasoning: { effort: 'low', summary: 'auto' } })
+    expect(await send('/v1/messages', { messages, max_tokens: 100, thinking: null }))
+      .toMatchObject({ output_config: { effort: 'low' } })
+    expect(await send('/api/chat', { messages, model: 'auto', think: null })).toMatchObject({ think: 'high' })
+    expect(await send('/api/chat', { messages, model: 'auto', think: false })).toMatchObject({ think: false })
+  })
+
+  it.each(['auto', 'auto-local', 'auto-fast'])('honors explicit thinking on short %s requests', async model => {
+    const discovery = makeDiscovery({ local: {
+      plain: { contextLength: 65536 }, limited: { ...named, thinking: { values: ['low'] } }, capable: named,
+    } })
+    const router = new RequestRouter(discovery, new LoadManager())
+    const body = { model, messages, think: 'high' }
+    const analysis = { ...router.analyzeRequest(body, 'chat'), native: true }
+    const choices = await router.selectForChat(body, undefined, undefined, analysis)
+    expect(choices?.map(c => c.modelName)).toEqual(['capable'])
+    expect(choices?.[0].rationale?.factors.find(f => f.id === 'thinking')?.value).toBeGreaterThanOrEqual(0)
+    const enabled = await router.selectForChat({ ...body, think: true })
+    expect(enabled?.every(c => c.modelInfo.profile.supportsThinking)).toBe(true)
   })
 
   it('classifies only explicit auto, respects user settings and caches only matching inputs', async () => {
@@ -270,6 +303,55 @@ describe('reasoning controls', () => {
     expect(batches).toHaveLength(2)
     expect(batches[1]).toEqual(['task: classification | query: Please help'])
     expect(load.getCurrentLoad(host)).toBe(0)
+  })
+
+  it.each(['slots', 'memory'])('stops using a previously warm embedder after dispatch exceeds %s', async limit => {
+    const batches: string[][] = []
+    const upstream = express().use(express.json())
+    upstream.post('/api/embed', (req, res) => {
+      batches.push(req.body.input)
+      res.json({ embeddings: req.body.input.length === 1 ? [[0, 1]] : [...references, [0, 1]] })
+    })
+    upstream.post('/api/chat', (req, res) => { res.json(req.body) })
+    const { router, inventory, base } = await route(upstream, { chat: named, [embedder]: embedding })
+    router.configureTuning({ ...tuningDefaults, adaptiveReasoning: true, decisionTimeout: 2000 })
+    if (limit === 'slots') inventory.memory.maxLoaded = 1
+    else inventory.memory.noFitBytes = 1.5e9
+    const chat = (content: string) => postJson(base, '/api/chat', {
+      model: 'auto', stream: false, messages: [{ role: 'user', content }],
+    }).then(response => response.json())
+    expect(await chat('first')).toMatchObject({ think: 'high' })
+    expect(await chat('second')).not.toHaveProperty('think')
+    expect(batches).toHaveLength(1)
+    expect(JSON.stringify(batches)).not.toContain('second')
+    // A later probe can confirm that the embedder is available again.
+    inventory.loaded!.models = [loaded(embedder)]
+    expect(await chat('third')).toMatchObject({ think: 'high' })
+    expect(batches).toHaveLength(2)
+  })
+
+  it('does not warm at the exact footprint that previously caused eviction', async () => {
+    const upstream = express().use(express.json())
+    const batches: string[][] = []
+    upstream.post('/api/embed', (req, res) => { batches.push(req.body.input); res.json({ embeddings: references }) })
+    upstream.get('/api/ps', (_req, res) => { res.json({ models: [{ name: embedder }] }) })
+    const { router, inventory, load, discovery } = await route(upstream, { chat: named, [embedder]: embedding })
+    const warm = jest.spyOn(load, 'useSpareCapacity')
+    const previous = { ...loaded(embedder), size: 350e6, sizeVram: 350e6, expiresAt: Date.now() + 60000 }
+    inventory.models.get(embedder)!.measuredFootprint = previous.size
+    observeLoadedSnapshot(inventory.memory, [previous])
+    inventory.loaded!.models = [{ ...loaded('chat'), size: 2e9, sizeVram: 2e9 }]
+    observeLoadedSnapshot(inventory.memory, inventory.loaded!.models)
+    expect(inventory.memory.noFitBytes).toBe(2350e6)
+    router.configureTuning({ ...tuningDefaults, adaptiveReasoning: true })
+    await router.selectForChat({ model: 'auto', messages })
+    await new Promise(resolve => setImmediate(resolve))
+    expect(warm).not.toHaveBeenCalled()
+    // An operator-specified capacity is inclusive, unlike a learned failure.
+    jest.spyOn(discovery, 'getNodeMemory').mockReturnValue({ bytes: 2350e6, source: 'config' })
+    await router.selectForChat({ model: 'auto', messages })
+    await waitFor(() => inventory.loaded?.models[0]?.name === embedder)
+    expect(batches).toHaveLength(1)
   })
 
   it('backs off after failed background loading without delaying or failing generation', async () => {
@@ -468,6 +550,68 @@ describe('context and workload learning', () => {
     }, 'responses')
     expect(result.estimatedInputTokens).toBeGreaterThan(300)
     expect(result.maxOutputTokens).toBe(18)
+  })
+
+  it('keeps large structured output schemas out of prompt estimates without changing the payload', async () => {
+    const upstream = express().use(express.json())
+    upstream.post(['/api/generate', '/v1/chat/completions'], (req, res) => { res.json(req.body) })
+    const { router, base } = await route(upstream, { chat: { contextLength: 4096 } })
+    const schema = { type: 'object', properties: { x: { type: 'string', description: 'x'.repeat(17000) } } }
+    const native = { model: 'auto', stream: false, prompt: 'hi', format: schema }
+    const openai = { model: 'auto', messages, response_format: { type: 'json_schema', json_schema: { name: 'x', schema } } }
+    expect(router.analyzeRequest(native, 'generate').estimatedInputTokens).toBe(1)
+    for (const adaptiveContext of [false, true]) {
+      router.configureTuning({ ...tuningDefaults, adaptiveContext })
+      const generate = await postJson(base, '/api/generate', native)
+      expect(await generate.json()).toMatchObject({ model: 'chat', format: schema })
+      const chat = await postJson(base, '/v1/chat/completions', openai)
+      expect(await chat.json()).toMatchObject({ model: 'chat', response_format: openai.response_format })
+    }
+  })
+
+  it('reserves context for assistant reasoning on a tool follow-up', async () => {
+    const upstream = express().use(express.json())
+    upstream.post('/api/chat', (req, res) => { res.json({ options: req.body.options }) })
+    const { router, base } = await route(upstream, { chat: named })
+    router.configureTuning({ ...tuningDefaults, adaptiveContext: true })
+    const assistant = { role: 'assistant', content: '', thinking: ' hi'.repeat(8000),
+      tool_calls: [{ function: { name: 'lookup', arguments: {} } }] }
+    const body = { model: 'auto', stream: false, think: true, messages: [...messages, assistant, { role: 'tool', content: 'ok' }] }
+    const response = await postJson(base, '/api/chat', body)
+    expect(await response.json()).toMatchObject({ options: { num_ctx: 16384 } })
+  })
+
+  it('counts text and detects images in Responses tool output arrays', async () => {
+    const discovery = makeDiscovery({ local: {
+      small: { contextLength: 4096 }, text: { contextLength: 16384 }, vision: { contextLength: 16384, supportsVision: true },
+    } })
+    const router = new RequestRouter(discovery, new LoadManager())
+    const body = (output: unknown) => ({ model: 'auto', input: [{ type: 'function_call_output', call_id: 'a', output }] })
+    const text = 'x'.repeat(32000)
+    const parts = [{ type: 'input_text', text }]
+    expect(router.analyzeRequest(body(parts), 'responses').estimatedInputTokens)
+      .toBe(router.analyzeRequest(body(text), 'responses').estimatedInputTokens)
+    expect((await router.selectForResponses(body(parts)))?.map(c => c.modelName)).not.toContain('small')
+    const image = { type: 'input_image', image_url: 'data:image/png;base64,AAAA' }
+    const choices = await router.selectForResponses(body([...parts, image]))
+    expect(choices?.map(c => c.modelName)).toEqual(['vision'])
+  })
+
+  it('prices a client-requested context expansion even when automatic sizing is disabled', async () => {
+    const discovery = makeDiscovery({ small: { chat: named }, ready: { chat: named } })
+    for (const [host, node] of discovery.inventory) {
+      node.loaded = { models: [loaded('chat', host === 'small' ? 4096 : 8192)], updatedAt: Date.now() }
+      node.models.get('chat')!.recentLoadMs = 30000
+    }
+    const router = new RequestRouter(discovery, new LoadManager())
+    router.configureTuning({ ...tuningDefaults, predictiveRouting: true })
+    const body = { model: 'auto', prompt: 'hi', options: { num_ctx: 8192 } }
+    const analysis = { ...router.analyzeRequest(body, 'generate'), native: true }
+    const [ready, small] = (await router.selectForChat(body, undefined, undefined, analysis))!
+    expect(ready).toMatchObject({ nodeHost: 'ready', plan: { cold: false } })
+    expect(small).toMatchObject({ nodeHost: 'small', plan: { cold: true } })
+    expect(small.plan?.numCtx).toBeUndefined()
+    expect(small.rationale!.predictedMs! - ready.rationale!.predictedMs!).toBe(30000)
   })
 
   it('counts prior generate token IDs and leaves custom template sizing to Ollama', async () => {

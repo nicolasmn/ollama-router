@@ -20,7 +20,8 @@ import {
   scoreCandidate,
 } from './routing-score.js'
 import { planInference, type InferencePlan } from './inference-plan.js'
-import { EffortClassifier, hasReasoningControl, requestsThinking } from './reasoning.js'
+import { EffortClassifier } from './effort-classifier.js'
+import { requestsThinking } from './reasoning.js'
 import { tuningDefaults, type TuningSettings } from './router-settings.js'
 import type { ScoreBreakdown } from './routing-score.js'
 
@@ -305,6 +306,13 @@ export class RequestRouter {
     return this.selectCached('responses', body, signal, undefined, analysis)
   }
 
+  // Configured capacity is inclusive. A learned noFitBytes value is the
+  // smallest observed failure, so the last usable byte is just below it.
+  private memoryBudget(host: string): number | null {
+    const { bytes, source } = this.discovery.getNodeMemory(host)
+    return bytes !== null && source === 'learned' ? bytes - 1 : bytes
+  }
+
   // Only the background path scans installed models. A confirmed warm model
   // always wins, even if a newer or smaller version is installed elsewhere.
   private findEmbedder(state: 'resident' | 'cold') {
@@ -316,6 +324,15 @@ export class RequestRouter {
       const busy = !this.load.canAcceptRequest(host)
       if (!cold && busy) continue
       const resident = node.loaded.models.filter(m => !m.expiresAt || m.expiresAt > now)
+      let freeBytes = Infinity
+      let freeSlots = Infinity
+      if (cold || resident.some(m => m.pending)) {
+        freeSlots = (this.discovery.getNodeLoadedLimit(host) ?? Infinity) - resident.length
+        freeBytes = (this.memoryBudget(host) ?? Infinity) - resident.reduce((sum, m) => sum + m.size, 0)
+        // A foreground reservation can have displaced the embedder since
+        // the last probe. Wait for /api/ps to confirm what survived.
+        if (freeSlots < 0 || freeBytes < 0) continue
+      }
       for (const { name } of cold ? node.models.values() : resident) {
         const model = node.models.get(name)
         if (!model?.profile.isEmbedding || model.profile.isRemote || disabledModelsStore.isDisabled(host, name)) continue
@@ -325,9 +342,7 @@ export class RequestRouter {
         if (cold) {
           // A load is already confirmed or in progress. Do not start a second one.
           if (loaded) return
-          if (resident.length >= (this.discovery.getNodeLoadedLimit(host) ?? Infinity)) continue
-          const capacity = this.discovery.getNodeMemory(host).bytes
-          if (capacity && resident.reduce((sum, m) => sum + m.size, 0) + estimateFootprint(model).bytes > capacity) continue
+          if (freeSlots === 0 || estimateFootprint(model).bytes > freeBytes) continue
         } else if (loaded?.pending) continue
         const size = loaded?.size ?? model.size
         // Only queue behind generation if no eligible host has a spare slot.
@@ -401,7 +416,7 @@ export class RequestRouter {
     const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, task)
     let needsWarmup = false
     if (task !== 'embeddings') finalAnalysis.native ??= false
-    if (task !== 'embeddings' && !hasReasoningControl(reqBody)) {
+    if (task !== 'embeddings' && finalAnalysis.clientThinking === undefined) {
       if (reqBody.model === 'auto-fast') finalAnalysis.effort = 'minimal'
       else if (this.tuning.adaptiveReasoning && reqBody.model === 'auto' && !forcedModel) {
         const text = latestUserText(reqBody).slice(0, 2048).trim()
@@ -859,7 +874,7 @@ export class RequestRouter {
 
     if (candidates.length === 0) return null
     const requested = analysis.clientThinking
-    if (alias === 'auto-fast' && requestsThinking(requested)) {
+    if (!decisionOnly && requestsThinking(requested)) {
       // Older servers can omit capability metadata. Keep pass-through as a
       // fallback when no eligible model advertises support for thinking.
       const capable = candidates.filter(({ modelInfo: { profile } }) => {
@@ -1003,7 +1018,7 @@ export class RequestRouter {
         modelInfo,
         node.models,
         node.loaded,
-        this.discovery.getNodeMemory(nodeHost).bytes,
+        this.memoryBudget(nodeHost),
         remote,
         Date.now(),
         this.discovery.getNodeLoadedLimit(nodeHost) ?? Infinity,

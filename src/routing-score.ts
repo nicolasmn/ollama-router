@@ -242,9 +242,9 @@ export class TaskProfile {
     if (tokens > LONG_CONTEXT_TOKENS) tags.push('long-context')
     if (turns > 10) tags.push('multi-turn')
 
-    // Avoid penalizing the capability an auto-fast client explicitly chose.
+    // Explicit reasoning is handled by candidate selection, independent of prompt complexity.
     const base = PROFILE_WEIGHTS[kind]
-    const fixedThinking = alias === 'auto-think' || (alias === 'auto-fast' && analysis.clientThinking !== undefined)
+    const fixedThinking = alias === 'auto-think' || analysis.clientThinking !== undefined
     const weights: FactorWeights = fixedThinking ? { ...base, thinking: 0 } : base
     return new TaskProfile(kind, reason, tags, weights)
   }
@@ -568,11 +568,11 @@ function thinkingFactor(modelInfo: ModelInfo, profile: TaskProfile, weight: numb
   // Thinking models spend hidden tokens before the first answer token: good
   // for hard tasks, a handicap when the goal is a fast reply.
   const sign = profile.kind === 'fast' ? -1 : 1
-  const value = thinks ? sign : 0
+  const value = thinks && weight && setting !== false ? sign : 0
   let detail = 'no thinking mode'
   if (thinks) detail = sign < 0 ? 'thinks before answering — slower for quick replies' : 'thinking mode helps on this task'
   if (setting !== undefined) detail = 'Requested thinking ' + (setting === false ? 'off' : setting === true ? 'on' : setting)
-  return makeFactor('thinking', 'Thinking', setting === false ? 0 : value, weight, setting === undefined ? 'static' : 'live', detail)
+  return makeFactor('thinking', 'Thinking', value, weight, setting === undefined ? 'static' : 'live', detail)
 }
 
 function reliabilityFactor(modelInfo: ModelInfo, weight: number): ScoreFactor {

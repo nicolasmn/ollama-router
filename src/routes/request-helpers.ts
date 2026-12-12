@@ -10,7 +10,7 @@ import type { DiscoveryManager } from '../discovery-manager.js'
 import type { LoadManager } from '../routing-state.js'
 import type { RequestHistoryManager } from '../request-history.js'
 import type { RoutingCandidate, RouterError } from '../request-router.js'
-import { applyControls } from '../reasoning.js'
+import { applyControls, isNativeGeneration } from '../reasoning.js'
 import type { PromptUsage } from '../inference-plan.js'
 import { cloudUsageStore } from '../cloud-usage.js'
 
@@ -511,7 +511,7 @@ function prepareDispatch(
 ) {
   const { nodeHost, modelName, plan } = candidate
   const outgoing = applyControls(body, endpoint, plan?.think, plan?.numCtx)
-  const context = endpoint === '/api/chat' || endpoint === '/api/generate'
+  const context = isNativeGeneration(endpoint)
     ? (outgoing.options as { num_ctx?: unknown } | undefined)?.num_ctx : undefined
   discovery.noteModelDispatched(nodeHost, modelName, Date.now(), typeof context === 'number' ? context : undefined)
   return outgoing

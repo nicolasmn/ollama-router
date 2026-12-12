@@ -1,6 +1,7 @@
 // request-analyzer.ts - Analyzes incoming requests for capability requirements
 
-import type { Decision, Effort } from './reasoning.js'
+import type { Decision } from './effort-classifier.js'
+import type { Effort } from './reasoning.js'
 
 export type EndpointType =
   | 'chat'
@@ -63,7 +64,8 @@ function stringifyContent(content: unknown): string {
     return (content as MessagePart[])
       .map((part) => {
         if (typeof part === 'string') return part
-        if (part?.type === 'text' || part?.type === 'input_text' || part?.type === 'output_text') return part.text || ''
+        if (part?.type === 'text' || part?.type === 'input_text' || part?.type === 'output_text' ||
+            part?.type === 'reasoning_text' || part?.type === 'summary_text') return part.text || ''
         return ''
       })
       .join(' ')
@@ -110,12 +112,12 @@ export function bodyHasImages(reqBody: Record<string, unknown> | undefined | nul
   return input.some(inputHasImages)
 }
 
-/** /v1/responses shape: images ride in `input` items as input_image parts. */
+/** Responses allows input_image parts in messages and function call outputs. */
 function inputHasImages(item: unknown): boolean {
   if (!item || typeof item !== 'object') return false
   const it = item as Record<string, unknown>
   if (it.type === 'input_image') return true
-  return Array.isArray(it.content) && hasImageContent(it.content)
+  return hasImageContent(it.content) || hasImageContent(it.output)
 }
 
 function countMatches(text: string, regex: RegExp): number {
@@ -148,16 +150,23 @@ function measureInput(body: Body, messages: RequestMessage[]) {
   let needsAudio = false
   for (const msg of messages) {
     const content = msg?.content
-    if (hasAudioContent(content)) needsAudio = true
+    if (hasAudioContent(content) || hasAudioContent(msg?.output)) needsAudio = true
     const text = stringifyContent(content)
     chars += text.length + 16
     if (msg?.role === 'user') userText = (userText + ' ' + text.slice(-4096)).slice(-4096)
+    // Tool follow-ups can render prior assistant reasoning in the prompt.
+    if (msg?.role === 'assistant') {
+      const thinking = msg.thinking ?? msg.reasoning
+      if (typeof thinking === 'string') chars += thinking.length
+    }
+    if (msg?.type === 'reasoning') chars += stringifyContent(msg.summary).length
     if (msg?.tool_calls) chars += JSON.stringify(msg.tool_calls).length
     if (typeof msg?.arguments === 'string') chars += msg.arguments.length
-    if (typeof msg?.output === 'string') chars += msg.output.length
+    if (msg?.output) chars += stringifyContent(msg.output).length
     if (Array.isArray(content)) {
       for (const part of content) {
         if (typeof part !== 'object' || !part) continue
+        if (part.type === 'thinking' && typeof part.thinking === 'string') chars += part.thinking.length
         if (part.type === 'tool_use' && part.input) chars += JSON.stringify(part.input).length
         if (part.type === 'tool_result') chars += stringifyContent(part.content).length
       }
@@ -170,8 +179,7 @@ function measureInput(body: Body, messages: RequestMessage[]) {
   }
   for (const field of [body.system, body.instructions, body.suffix]) chars += stringifyContent(field).length
   if (Array.isArray(body.tools) && body.tools.length) chars += JSON.stringify(body.tools).length
-  const schema = body.format ?? body.response_format
-  if (schema && typeof schema === 'object') chars += JSON.stringify(schema).length
+  // Ollama passes format and response_format to constrained decoding separately.
   return { estimatedInputTokens: Math.ceil(chars / 4), userText, needsAudio }
 }
 

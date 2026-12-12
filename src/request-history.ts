@@ -1,6 +1,6 @@
 // request-history.ts - Tracks recent requests for dashboard inspection
 import { createHash } from 'node:crypto'
-import type { Decision } from './reasoning.js'
+import type { Decision } from './effort-classifier.js'
 import type { ScoreBreakdown } from './routing-score.js'
 
 const DEFAULT_LIMIT = 40

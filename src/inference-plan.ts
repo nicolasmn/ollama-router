@@ -87,8 +87,11 @@ export function planInference(
       !analysis.needsVision && !analysis.needsAudio && input && max >= required && (!loaded || plan.loaded)) {
     const rounded = Math.min(max, 2 ** Math.ceil(Math.log2(Math.max(4096, required))))
     plan.numCtx = plan.loaded && plan.loaded >= required ? plan.loaded : rounded
-    if (plan.loaded && plan.numCtx > plan.loaded) plan.cold = true
   }
+  // An explicit native window can also require a runner reload. Keep the
+  // client's setting on the wire even when automatic sizing is disabled.
+  const window = analysis.native && (analysis.explicitContext ?? plan.numCtx)
+  if (window && window > 0 && plan.loaded && window !== plan.loaded) plan.cold = true
   return plan
 }
 

@@ -187,8 +187,11 @@ export class LoadManager {
   }
 
   setMaxConcurrentPerNode(limit: number): void {
+    if (limit === this.maxConcurrentPerNode) return
     this.maxConcurrentPerNode = limit
-    for (const host of this.changes.eventNames()) this.changes.emit(host)
+    // Only hosts with active requests can be at capacity. events.once also
+    // registers an 'error' listener, which must never be emitted as a host.
+    for (const host of this.loads.keys()) this.changes.emit(host)
   }
 
   getMaxConcurrentPerNode(): number {
