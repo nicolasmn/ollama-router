@@ -50,10 +50,14 @@ export class RequestPanel extends LitElement {
     drawerOpen: { type: Boolean },
     collapsed: { state: true },
     page: { state: true },
+    pageSize: { type: Number },
+    showPreviews: { type: Boolean },
   }
 
   constructor() {
     super()
+    this.pageSize = MAX_VISIBLE_REQUESTS
+    this.showPreviews = true
     this.requests = []
     this.selectedRequestId = null
     this.drawerOpen = false
@@ -126,7 +130,7 @@ export class RequestPanel extends LitElement {
               ? html`<span class="request-inline-error" title=${inlineError}>${
                   inlineError.length > 80 ? inlineError.slice(0, 79) + '…' : inlineError
                 }</span>`
-              : html`<span class="request-preview">${requestPreviewText(request)}</span>`}
+              : this.showPreviews ? html`<span class="request-preview">${requestPreviewText(request)}</span>` : ''}
             <span class="request-meta">
               ${metaItems.map((item, i) => html`
                 ${i > 0 ? html`<span class="request-meta-dot"></span>` : ''}
@@ -178,10 +182,10 @@ export class RequestPanel extends LitElement {
   }
 
   render() {
-    const totalPages = Math.max(1, Math.ceil(this.requests.length / MAX_VISIBLE_REQUESTS))
+    const totalPages = Math.max(1, Math.ceil(this.requests.length / this.pageSize))
     if (this.page >= totalPages) this.page = totalPages - 1
-    const start = this.page * MAX_VISIBLE_REQUESTS
-    const visibleRequests = this.requests.slice(start, start + MAX_VISIBLE_REQUESTS)
+    const start = this.page * this.pageSize
+    const visibleRequests = this.requests.slice(start, start + this.pageSize)
 
     return html`
       <section class="requests-shell panel">

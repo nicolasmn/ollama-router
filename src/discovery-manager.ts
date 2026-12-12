@@ -4,6 +4,7 @@ import {
   type LoadedModel, type MemorySource, type ThinkingMetadata,
 } from './models.js'
 import { resolveNodeMemoryBytes, type NodeMemoryEntry } from './config.js'
+import type { RouterSettings } from './router-settings.js'
 import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint } from './routing-score.js'
 import { createLogger } from './logger.js'
 import { MetricsStore, type PersistedModelMetrics } from './metrics-store.js'
@@ -42,7 +43,7 @@ export interface DiscoveryConfig {
 
 const DEFAULT_PROBE_INTERVAL = 30_000
 const DEFAULT_SCAN_INTERVAL = 60_000
-const DEFAULT_SCAN_INTERVAL_ACTIVE = 30 * 60_000
+export const DEFAULT_SCAN_INTERVAL_ACTIVE = 30 * 60_000
 
 export class DiscoveryManager {
   inventory: Map<string, NodeInfo>
@@ -393,21 +394,51 @@ export class DiscoveryManager {
 
   startPeriodicProbe(): void {
     if (this.probeTimer) return
+    this.scheduleProbe()
+    this.scheduleNetworkScan()
+  }
+
+  configureDiscovery(settings: Pick<RouterSettings, 'autoDiscover' | 'discoveryInterval' | 'networkScanInterval' | 'networkScanIntervalActive'>): void {
+    if (this.discoveryInterval !== settings.discoveryInterval) {
+      this.discoveryInterval = settings.discoveryInterval
+      if (this.probeTimer) this.scheduleProbe()
+    }
+    const scanChanged = this.autoDiscover !== settings.autoDiscover ||
+      this.networkScanInterval !== settings.networkScanInterval ||
+      this.networkScanIntervalActive !== settings.networkScanIntervalActive
+    this.autoDiscover = settings.autoDiscover
+    this.networkScanInterval = settings.networkScanInterval
+    this.networkScanIntervalActive = settings.networkScanIntervalActive
+    if (scanChanged && this.probeTimer) this.scheduleNetworkScan()
+  }
+
+  private scheduleProbe(): void {
+    if (this.probeTimer) clearInterval(this.probeTimer)
     this.probeTimer = setInterval(
       () => this.performProbe().catch((err: Error) => logger.warn({ err: err.message }, 'Periodic probe failed')),
       this.discoveryInterval,
     )
-    if (this.autoDiscover) {
-      this.scanTimer = setInterval(
-        () => this.discoverNetworkNodes().catch((err: Error) => logger.warn({ err: err.message }, 'Periodic scan failed')),
-        this._determineNextScanInterval(),
-      )
-    }
+  }
+
+  private scheduleNetworkScan(): void {
+    if (this.scanTimer) clearTimeout(this.scanTimer)
+    this.scanTimer = null
+    if (!this.autoDiscover) return
+    const timer = setTimeout(async () => {
+      try {
+        await this.discoverNetworkNodes()
+      } catch (err) {
+        logger.warn({ err }, 'Periodic scan failed')
+      } finally {
+        if (this.scanTimer === timer) this.scheduleNetworkScan()
+      }
+    }, this._determineNextScanInterval())
+    this.scanTimer = timer
   }
 
   stopPeriodicProbe(): void {
     if (this.probeTimer) { clearInterval(this.probeTimer); this.probeTimer = null }
-    if (this.scanTimer) { clearInterval(this.scanTimer); this.scanTimer = null }
+    if (this.scanTimer) { clearTimeout(this.scanTimer); this.scanTimer = null }
     for (const timer of this._wakeProbes.values()) clearInterval(timer)
     this._wakeProbes.clear()
     for (const timer of this._keepAliveTimers.values()) clearInterval(timer)

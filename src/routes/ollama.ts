@@ -8,10 +8,9 @@ import { pipeline } from 'node:stream/promises'
 import pino from 'pino'
 import type { Application, Request, Response } from 'express'
 import { VIRTUAL_MODELS, type RequestRouter } from '../request-router.js'
-import { INFERENCE_TIMEOUT, ROUTER_FALLBACK_TO_AUTO } from '../config.js'
 import type { DiscoveryManager } from '../discovery-manager.js'
 import { resolveModelName, type ModelInfo } from '../models.js'
-import { readJsonBody } from './request-helpers.js'
+import { inferenceTimeout, readJsonBody } from './request-helpers.js'
 
 const logger = pino()
 
@@ -254,7 +253,7 @@ export function setupOllamaRoutes(
         if (target) body.model = target.resolvedName
 
         if (!nodeHost) {
-          if (ROUTER_FALLBACK_TO_AUTO && requestRouter) {
+          if (requestRouter?.fallbackToAuto) {
             const candidates = await requestRouter.selectForEmbeddings(
               body,
               abortController.signal,
@@ -282,8 +281,8 @@ export function setupOllamaRoutes(
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
-          headersTimeout: 60_000,
-          bodyTimeout: 60_000,
+          headersTimeout: inferenceTimeout(res),
+          bodyTimeout: inferenceTimeout(res),
           signal: abortController.signal,
         })
         res.status(resp.statusCode)
@@ -302,7 +301,7 @@ export function setupOllamaRoutes(
   }
 
   for (const endpoint of ['/api/pull', '/api/push', '/api/create']) {
-    app.post(endpoint, (req, res) => proxyModelRequest(req, res, discoveryManager, endpoint, INFERENCE_TIMEOUT))
+    app.post(endpoint, (req, res) => proxyModelRequest(req, res, discoveryManager, endpoint, inferenceTimeout(res)))
   }
   app.post('/api/copy', (req, res) => proxyModelRequest(req, res, discoveryManager, '/api/copy', 30_000))
   app.delete('/api/delete', (req, res) => proxyModelRequest(req, res, discoveryManager, '/api/delete', 30_000))

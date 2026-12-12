@@ -858,6 +858,10 @@ describe('Unknown model — cancel and fallback', () => {
       const candidates = result ?? []
       expect(candidates.length).toBeGreaterThan(0)
       for (const c of candidates) expect(c.modelName).not.toBe('ghost-model:7b')
+
+      router.setFallbackToAuto(false)
+      await expect(router.selectForChat({ model: 'ghost-model:7b', messages: [{ role: 'user', content: 'hi' }] }))
+        .rejects.toMatchObject({ statusCode: 404 })
     })
 
     it('returns embedding candidate for unknown embed model', async () => {

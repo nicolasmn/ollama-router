@@ -1,16 +1,17 @@
 // app.ts - Application factory
 import http from 'node:http'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import express from 'express'
 import { createLogger } from './logger.js'
-import { DiscoveryManager } from './discovery-manager.js'
+import { RouterSettingsStore } from './router-settings.js'
+import { DiscoveryManager, DEFAULT_SCAN_INTERVAL_ACTIVE } from './discovery-manager.js'
 import { disabledModelsStore, LoadManager } from './routing-state.js'
 import { RequestHistoryManager } from './request-history.js'
 import { RequestRouter } from './request-router.js'
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { setupInferenceRoutes } from './routes/inference.js'
-import { createAdminRouter, healthHandler, WsManager } from './routes/admin.js'
+import { createAdminRouter, healthHandler, WsManager, type DashboardSettingsDeps } from './routes/admin.js'
 import { setupOllamaRoutes } from './routes/ollama.js'
 import { setupAudioRoutes } from './routes/audio.js'
 import {
@@ -18,6 +19,9 @@ import {
   OLLAMA_CLOUD_API_KEY,
   DISABLED_MODELS_FILE,
   OLLAMA_NODE_MEMORY_GB,
+  INFERENCE_TIMEOUT,
+  ROUTER_FALLBACK_TO_AUTO,
+  METRICS_FILE,
 } from './config.js'
 import { cloudUsageStore } from './cloud-usage.js'
 
@@ -32,6 +36,7 @@ export interface AppConfig {
   autoDiscover: boolean
   networkScanInterval: number
   metricsFile?: string | null
+  settingsFile?: string
 }
 
 export interface AppManagers {
@@ -117,6 +122,19 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
 
   const requestRouter = new RequestRouter(discoveryManager, loadManager)
   const requestHistoryManager = new RequestHistoryManager()
+  const settings = new RouterSettingsStore({
+    maxConcurrentPerNode: config.maxConcurrentPerNode,
+    fallbackToAuto: ROUTER_FALLBACK_TO_AUTO,
+    inferenceTimeout: INFERENCE_TIMEOUT,
+    discoveryInterval: config.discoveryInterval,
+    autoDiscover: config.autoDiscover,
+    networkScanInterval: config.networkScanInterval,
+    networkScanIntervalActive: DEFAULT_SCAN_INTERVAL_ACTIVE,
+  }, config.settingsFile ?? join(dirname(config.metricsFile || METRICS_FILE), 'router-settings.json'), (values) => {
+    loadManager.setMaxConcurrentPerNode(values.maxConcurrentPerNode)
+    discoveryManager.configureDiscovery(values)
+    requestRouter.setFallbackToAuto(values.fallbackToAuto)
+  })
 
   // Run discovery in the background so the HTTP server can start immediately.
   // startPeriodicProbe() is chained to run after initialize() completes.
@@ -168,6 +186,14 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
     loadManager,
     requestRouter,
     requestHistoryManager,
+    {
+      store: settings,
+      installation: {
+        port: config.port,
+        configuredNodes: config.ollamaNodes.length,
+        cloudConfigured: discoveryManager.getCloudInfo().configured,
+      },
+    },
   )
 
   const server = http.createServer(app)
@@ -203,7 +229,10 @@ export function createRoutes(
   loadManager: LoadManager,
   requestRouter: RequestRouter,
   requestHistoryManager: RequestHistoryManager,
+  settings?: DashboardSettingsDeps,
 ): void {
+  if (settings) app.locals.routerSettings = settings.store
+
   // Per-process secret gating the privacy-sensitive request detail endpoint.
   // Handed to browsers as an HttpOnly SameSite=Strict cookie with the
   // dashboard page; same-origin fetches include it automatically.
@@ -225,7 +254,7 @@ export function createRoutes(
     res.json({ object: 'list', data: requestRouter.getModelCatalog() })
   })
   setupInferenceRoutes(app, { discoveryManager, loadManager, requestRouter, requestHistoryManager })
-  setupOllamaRoutes(app, discoveryManager)
+  setupOllamaRoutes(app, discoveryManager, requestRouter)
   setupAudioRoutes(app, discoveryManager, loadManager, requestRouter, requestHistoryManager)
   app.use(
     '/admin',
@@ -234,6 +263,7 @@ export function createRoutes(
       loadManager,
       requestHistoryManager,
       dashboardSecret,
+      settings,
     }),
   )
 }

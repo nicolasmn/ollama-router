@@ -17,12 +17,12 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import pino from 'pino'
 import type { Application, Request, Response } from 'express'
-import { INFERENCE_TIMEOUT, AUDIO_MAX_CAPTURE_BYTES, resolveAudioCaptureDir } from '../config.js'
+import { AUDIO_MAX_CAPTURE_BYTES, resolveAudioCaptureDir } from '../config.js'
 import type { DiscoveryManager } from '../discovery-manager.js'
 import type { LoadManager } from '../routing-state.js'
 import type { RequestRouter } from '../request-router.js'
 import type { RequestHistoryManager } from '../request-history.js'
-import { makeRequestId, readRawBody } from './request-helpers.js'
+import { inferenceTimeout, makeRequestId, readRawBody } from './request-helpers.js'
 
 const logger = pino()
 
@@ -258,8 +258,8 @@ async function handleAudioRequest(
               : {}),
           },
           body: outboundBody,
-          headersTimeout: INFERENCE_TIMEOUT,
-          bodyTimeout: INFERENCE_TIMEOUT,
+          headersTimeout: inferenceTimeout(res),
+          bodyTimeout: inferenceTimeout(res),
           signal: abortController.signal,
         })
       } catch (err) {
