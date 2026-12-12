@@ -10,6 +10,8 @@ import type { DiscoveryManager } from '../discovery-manager.js'
 import type { LoadManager } from '../routing-state.js'
 import type { RequestHistoryManager } from '../request-history.js'
 import type { RoutingCandidate, RouterError } from '../request-router.js'
+import { applyControls, isNativeGeneration } from '../reasoning.js'
+import type { PromptUsage } from '../inference-plan.js'
 import { cloudUsageStore } from '../cloud-usage.js'
 
 export type { RouterError } from '../request-router.js'
@@ -75,12 +77,20 @@ function extractEvalDurationMs(result: unknown): number {
   return Math.round(ns / 1e6)
 }
 
-/** Ollama reports the number of tokens in eval_count; 0 when absent/zero. */
-function extractEvalCount(result: unknown): number {
-  if (!result || typeof result !== 'object') return 0
-  const count = (result as Record<string, unknown>).eval_count
-  if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) return 0
-  return Math.round(count)
+function promptUsage(result: unknown): PromptUsage | undefined {
+  if (!result || typeof result !== 'object') return
+  const body = result as Record<string, unknown>
+  const usage = body.usage as Record<string, unknown> | undefined
+  const count = body.prompt_eval_count ?? usage?.prompt_tokens ?? usage?.input_tokens
+  if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) return
+  const details = (usage?.prompt_tokens_details ?? usage?.input_tokens_details) as Record<string, unknown> | undefined
+  const cached = body.prompt_eval_cached_count ?? details?.cached_tokens
+  const duration = body.prompt_eval_duration
+  return {
+    count,
+    cached: typeof cached === 'number' && cached >= 0 ? cached : undefined,
+    durationMs: typeof duration === 'number' && duration > 0 ? duration / 1e6 : undefined,
+  }
 }
 
 /**
@@ -97,11 +107,19 @@ function streamDeltaText(parsed: Record<string, unknown>): string {
     if (thinking) return thinking
   }
   if (typeof parsed.response === 'string' && parsed.response) return parsed.response
-  const choices = parsed.choices as Array<{ delta?: { content?: unknown } | null; text?: unknown }> | undefined
+  if (typeof parsed.thinking === 'string') return parsed.thinking
+  const choices = parsed.choices as Array<{ delta?: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown } | null; text?: unknown }> | undefined
   const delta = choices?.[0]?.delta
   if (delta && typeof delta.content === 'string' && delta.content) return delta.content
+  const reasoning = delta?.reasoning ?? delta?.reasoning_content
+  if (typeof reasoning === 'string') return reasoning
   if (choices?.[0] && typeof choices[0].text === 'string' && choices[0].text) return choices[0].text
-  if (parsed.type === 'response.output_text.delta' && typeof parsed.delta === 'string' && parsed.delta) {
+  if (parsed.type === 'content_block_delta') {
+    const change = parsed.delta as { text?: string; thinking?: string }
+    return change?.text ?? change?.thinking ?? ''
+  }
+  if ((parsed.type === 'response.output_text.delta' || parsed.type === 'response.reasoning_summary_text.delta') &&
+      typeof parsed.delta === 'string') {
     return parsed.delta
   }
   return ''
@@ -474,13 +492,29 @@ export async function forwardRequest(
     bodyTimeout: options.timeout ?? INFERENCE_TIMEOUT,
     signal: options.signal,
   })
-  if (resp.statusCode === 503) throw new Error('Node busy')
+  if (resp.statusCode === 503) {
+    await resp.body.dump()
+    throw new Error('Node busy')
+  }
   if (resp.statusCode < 200 || resp.statusCode >= 300) {
     let detail = ''
     try { detail = await resp.body.text() } catch { /* ignore */ }
     throw Object.assign(new Error(`HTTP ${resp.statusCode}${detail ? ': ' + detail : ''}`), { statusCode: resp.statusCode, upstreamDetail: detail }) as RouterError
   }
   return resp.body.json()
+}
+
+// Account for the exact native window we send, including a client's explicit
+// num_ctx. Streaming and retry attempts must reserve the same projected size.
+function prepareDispatch(
+  discovery: DiscoveryManager, candidate: RoutingCandidate, body: Record<string, unknown>, endpoint: string,
+) {
+  const { nodeHost, modelName, plan } = candidate
+  const outgoing = applyControls(body, endpoint, plan?.think, plan?.numCtx)
+  const context = isNativeGeneration(endpoint)
+    ? (outgoing.options as { num_ctx?: unknown } | undefined)?.num_ctx : undefined
+  discovery.noteModelDispatched(nodeHost, modelName, Date.now(), typeof context === 'number' ? context : undefined)
+  return outgoing
 }
 
 export interface StreamingRequestOptions {
@@ -589,19 +623,20 @@ export async function handleStreamingRequest(
       res.status(429).json({ error: 'Node at capacity' })
       return
     }
-    discoveryManager.noteModelDispatched(nodeHost, modelName)
-
+    const outgoing = prepareDispatch(discoveryManager, candidate, reqBody, endpoint)
     const apiKey = discoveryManager.getCloudApiKey(nodeHost)
-    const useRaw = opts.rawBody != null && canForwardRaw(reqBody, modelName, endpoint)
+    const useRaw = outgoing === reqBody && opts.rawBody != null && canForwardRaw(reqBody, modelName, endpoint)
     const bodyPayload = useRaw
       ? opts.rawBody!
-      : JSON.stringify(await sanitizeMessages({ ...reqBody, model: modelName }, endpoint))
+      : JSON.stringify(await sanitizeMessages({ ...outgoing, model: modelName }, endpoint))
     const startTime = Date.now()
     let modelLoadMs = 0
     // Streaming telemetry, from either wire format:
     // - native Ollama streams carry eval stats on the final NDJSON chunk
-    // - OpenAI-format SSE never does, so tokens are estimated from deltas
+    // - Prefer SSE usage when present, otherwise estimate from text deltas
     let firstChunkMs = 0      // elapsed ms until first content-bearing chunk (TTFT)
+    let prompt: PromptUsage | undefined
+    let streamError: Error | undefined
     let streamEvalCount = 0
     let streamEvalDurMs = 0
     let contentChars = 0
@@ -614,17 +649,26 @@ export async function handleStreamingRequest(
       try {
         let parsed = parseStreamLine(trimmed)
         if (!parsed) return { line: raw, parsed: null }
-        if (firstChunkMs === 0 && !isLoadOnlyResponse(parsed)) {
-          firstChunkMs = Date.now() - startTime
+        if (parsed.error || parsed.type === 'error' || parsed.type === 'response.failed') {
+          const error = parsed.error ?? (parsed.response as Record<string, unknown>)?.error
+          const message = typeof error === 'string' ? error : (error as Record<string, unknown>)?.message
+          streamError = new Error(typeof message === 'string' ? message : 'Upstream stream failed')
         }
-        const chunkLoadMs = extractLoadDurationMs(parsed)
-        if (chunkLoadMs > 0) modelLoadMs = chunkLoadMs
-        const chunkEvalCount = extractEvalCount(parsed)
-        if (chunkEvalCount > 0) streamEvalCount = chunkEvalCount
-        const chunkEvalDurMs = extractEvalDurationMs(parsed)
-        if (chunkEvalDurMs > 0) streamEvalDurMs = chunkEvalDurMs
         const deltaText = streamDeltaText(parsed)
-        if (deltaText) contentChars += deltaText.length
+        if (deltaText) {
+          if (!firstChunkMs) firstChunkMs = Math.max(1, Date.now() - startTime)
+          contentChars += deltaText.length
+        }
+        // Only inspect usage-bearing events, not every streamed token.
+        if (parsed.done || parsed.usage || parsed.type === 'response.completed') {
+          const stats = parsed.type === 'response.completed' ? parsed.response as Record<string, unknown> : parsed
+          const usage = stats?.usage as Record<string, unknown> | undefined
+          const tokens = stats?.eval_count ?? usage?.completion_tokens ?? usage?.output_tokens
+          if (typeof tokens === 'number' && tokens > 0) streamEvalCount = tokens
+          prompt = promptUsage(stats) ?? prompt
+          modelLoadMs = extractLoadDurationMs(stats) || modelLoadMs
+          streamEvalDurMs = extractEvalDurationMs(stats) || streamEvalDurMs
+        }
         let line = raw
         if (modelName && parsed.model !== modelName) {
           parsed = { ...parsed, model: modelName }
@@ -654,7 +698,10 @@ export async function handleStreamingRequest(
         signal: abortController.signal,
       })
 
-      if (resp.statusCode === 503) throw new Error('Node busy')
+      if (resp.statusCode === 503) {
+        await resp.body.dump()
+        throw new Error('Node busy')
+      }
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         let detail = ''
         try {
@@ -709,11 +756,12 @@ export async function handleStreamingRequest(
         },
       })
       await pipeline(resp.body, captureTransform, res)
+      // An upstream may report a failure after it has sent HTTP 200. Forward
+      // the entire stream but never learn throughput from a partial response.
+      if (streamError) throw streamError
 
       const latency = Date.now() - startTime
       const ttftMs = firstChunkMs > 0 ? firstChunkMs : 0
-      // Native Ollama streams report eval stats on the final chunk; for
-      // OpenAI-format SSE estimate tokens from the delta text.
       const tokensGenerated =
         streamEvalCount > 0
           ? streamEvalCount
@@ -727,12 +775,12 @@ export async function handleStreamingRequest(
             ? Math.max(1, latency - ttftMs)
             : 0
       discoveryManager.updateModelMetrics(nodeHost, modelName, latency, tokensGenerated, endpoint, {
-        ttftMs,
+        ttftMs, plan: candidate.plan, prompt,
         loadMs: modelLoadMs,
         decodeMs,
       })
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'success', latency })
-      requestHistoryManager.finishRequest(requestId, { status: 'success', responseStatus: 200, latency, nodeHost, modelName, tokensGenerated, modelLoadMs })
+      requestHistoryManager.finishRequest(requestId, { status: 'success', responseStatus: 200, latency, nodeHost, modelName, tokensGenerated, tokensPrompt: prompt?.count, modelLoadMs })
       requestHistoryManager.finalizeStreamingResponse(requestId)
       maybeRefreshCloudUsage(apiKey)
       logger.info({ requestId, nodeHost, modelName, endpoint, latency }, 'Streaming request successful')
@@ -741,7 +789,7 @@ export async function handleStreamingRequest(
       const clientDisconnected =
         isAbortError(typedErr) ||
         typedErr?.code === 'ERR_STREAM_DESTROYED' ||
-        res.destroyed
+        (res.destroyed && !res.writableFinished)
       const latency = Date.now() - startTime
 
       if (clientDisconnected) {
@@ -816,7 +864,7 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
       requestHistoryManager.finishRequest(requestId, { status: 'aborted', responseStatus: 0, abortReason: 'client_disconnect', failureCategory: 'client_abort', retryHint: 'no_retry' })
       return true
     }
-    const { nodeHost, modelName } = candidates[index]
+    const { nodeHost, modelName, plan } = candidates[index]
 
     try {
       loadManager.incrementLoad(nodeHost)
@@ -826,21 +874,21 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
       logger.debug({ requestId, nodeHost }, 'Node capacity exceeded, trying next')
       continue
     }
-    discoveryManager.noteModelDispatched(nodeHost, modelName)
-
     const apiKey = discoveryManager.getCloudApiKey(nodeHost)
     const startTime = Date.now()
 
     try {
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'waiting', attemptReason: index === 0 ? 'first_try' : 'fallback_error' })
 
-      let result = await forwardRequest(nodeHost, modelName, reqBody, endpoint, { signal, apiKey, rawBody, timeout: inferenceTimeout(res) })
+      const outgoing = prepareDispatch(discoveryManager, candidates[index], reqBody, endpoint)
+      const options = { signal, apiKey, rawBody: outgoing === reqBody ? rawBody : null, timeout: inferenceTimeout(res) }
+      let result = await forwardRequest(nodeHost, modelName, outgoing, endpoint, options)
       let modelLoadMs = extractLoadDurationMs(result)
 
       if (isLoadOnlyResponse(result)) {
         logger.info({ requestId, nodeHost, modelName }, 'Load-only response, retrying')
         requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'waiting', attemptReason: 'load_retry' })
-        result = await forwardRequest(nodeHost, modelName, reqBody, endpoint, { signal, apiKey, timeout: inferenceTimeout(res) })
+        result = await forwardRequest(nodeHost, modelName, outgoing, endpoint, options)
         modelLoadMs = extractLoadDurationMs(result) || modelLoadMs
       }
 
@@ -850,12 +898,13 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
       const latency = Date.now() - startTime
       if (responseContentFrom) requestHistoryManager.updateResponseContent(requestId, responseContentFrom(result))
       const tokensGenerated = tokensFromResult(result)
+      const prompt = promptUsage(result)
       discoveryManager.updateModelMetrics(nodeHost, modelName, latency, tokensGenerated, endpoint, {
-        loadMs: modelLoadMs,
+        plan, prompt, loadMs: modelLoadMs,
         decodeMs: extractEvalDurationMs(result),
       })
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'success', latency })
-      requestHistoryManager.finishRequest(requestId, { status: 'success', responseStatus: 200, latency, nodeHost, modelName, tokensGenerated, modelLoadMs })
+      requestHistoryManager.finishRequest(requestId, { status: 'success', responseStatus: 200, latency, nodeHost, modelName, tokensGenerated, tokensPrompt: prompt?.count, modelLoadMs })
       maybeRefreshCloudUsage(apiKey)
       logger.info({ requestId, nodeHost, modelName, latency }, successLog ?? `${endpoint} successful`)
       res.json(result)

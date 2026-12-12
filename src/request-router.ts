@@ -1,10 +1,11 @@
 // request-router.ts - Selects optimal Ollama node/model for each request
-import { RequestAnalyzer, bodyHasImages } from './request-analyzer.js'
+import { setImmediate as setImmediateAsync } from 'node:timers/promises'
+import { RequestAnalyzer, bodyHasImages, latestUserText } from './request-analyzer.js'
 import type { AnalysisResult } from './request-analyzer.js'
 import { createLogger } from './logger.js'
 import type { DiscoveryManager } from './discovery-manager.js'
 import { disabledModelsStore, forceModelStore, type LoadManager } from './routing-state.js'
-import { ModelInfo, NodeInfo, resolveModelName } from './models.js'
+import { type LoadedModel, ModelInfo, NodeInfo, resolveModelName } from './models.js'
 import { ROUTER_FALLBACK_TO_AUTO } from './config.js'
 import { cloudUsageStore } from './cloud-usage.js'
 import {
@@ -14,9 +15,14 @@ import {
   cloudUsagePressure,
   computeEvictionSignal,
   computeWarmSignal,
+  estimateFootprint,
   fitsContext,
   scoreCandidate,
 } from './routing-score.js'
+import { planInference, type InferencePlan } from './inference-plan.js'
+import { EffortClassifier } from './effort-classifier.js'
+import { requestsThinking } from './reasoning.js'
+import { tuningDefaults, type TuningSettings } from './router-settings.js'
 import type { ScoreBreakdown } from './routing-score.js'
 
 const logger = createLogger('router')
@@ -115,6 +121,7 @@ export interface RoutingCandidate {
   modelInfo: ModelInfo
   score: number
   forcedModel?: boolean
+  plan?: InferencePlan
   rationale?: ScoreBreakdown
 }
 
@@ -165,6 +172,24 @@ export class RequestRouter {
   readonly load: LoadManager
   private _fallbackToAuto = ROUTER_FALLBACK_TO_AUTO
   private readonly analyzer: RequestAnalyzer
+  private readonly classifier = new EffortClassifier()
+  private warming?: AbortController
+  private nextWarmup = 0
+  private tuning = tuningDefaults
+
+  configureTuning(settings: TuningSettings): void {
+    this.tuning = settings
+    if (!settings.adaptiveReasoning) this.warming?.abort()
+    this.#routingCache.clear()
+    this.#conversationCache.clear()
+  }
+
+  // Ranked candidates embed request-specific effort, context and live estimates.
+  // Reserve the cheap fast paths for fixed model names with static settings.
+  private canCacheRanking(body: Record<string, unknown>): boolean {
+    return !this.tuning.adaptiveContext && !this.tuning.predictiveRouting &&
+      typeof body.model === 'string' && !!body.model && !VIRTUAL_MODELS.has(body.model) && !this.fallbackToAuto
+  }
   readonly #routingCache = new Map<string, { candidates: RoutingCandidate[]; cachedAt: number }>()
   /** Conversation-fast-path cache keyed by conversation_id (+ cheap signals),
    *  so running threads skip re-analysis and re-scoring on every turn. */
@@ -281,6 +306,83 @@ export class RequestRouter {
     return this.selectCached('responses', body, signal, undefined, analysis)
   }
 
+  // Configured capacity is inclusive. A learned noFitBytes value is the
+  // smallest observed failure, so the last usable byte is just below it.
+  private memoryBudget(host: string): number | null {
+    const { bytes, source } = this.discovery.getNodeMemory(host)
+    return bytes !== null && source === 'learned' ? bytes - 1 : bytes
+  }
+
+  // Only the background path scans installed models. A confirmed warm model
+  // always wins, even if a newer or smaller version is installed elsewhere.
+  private findEmbedder(state: 'resident' | 'cold') {
+    const cold = state === 'cold'
+    let candidate: { host: string; model: ModelInfo; loaded?: LoadedModel; family: string; size: number; busy: boolean } | undefined
+    const now = Date.now()
+    for (const [host, node] of this.discovery.getNodes()) {
+      if (!node.reachable || node.cloud || !node.loaded) continue
+      const busy = !this.load.canAcceptRequest(host)
+      if (!cold && busy) continue
+      const resident = node.loaded.models.filter(m => !m.expiresAt || m.expiresAt > now)
+      let freeBytes = Infinity
+      let freeSlots = Infinity
+      if (cold || resident.some(m => m.pending)) {
+        freeSlots = (this.discovery.getNodeLoadedLimit(host) ?? Infinity) - resident.length
+        freeBytes = (this.memoryBudget(host) ?? Infinity) - resident.reduce((sum, m) => sum + m.size, 0)
+        // A foreground reservation can have displaced the embedder since
+        // the last probe. Wait for /api/ps to confirm what survived.
+        if (freeSlots < 0 || freeBytes < 0) continue
+      }
+      for (const { name } of cold ? node.models.values() : resident) {
+        const model = node.models.get(name)
+        if (!model?.profile.isEmbedding || model.profile.isRemote || disabledModelsStore.isDisabled(host, name)) continue
+        const family = name.split(':', 1)[0]
+        if (family !== 'embeddinggemma-2' && family !== 'embeddinggemma') continue
+        const loaded = resident.find(m => m.name === name)
+        if (cold) {
+          // A load is already confirmed or in progress. Do not start a second one.
+          if (loaded) return
+          if (freeSlots === 0 || estimateFootprint(model).bytes > freeBytes) continue
+        } else if (loaded?.pending) continue
+        const size = loaded?.size ?? model.size
+        // Only queue behind generation if no eligible host has a spare slot.
+        if (busy && candidate && !candidate.busy) continue
+        if (candidate?.busy === busy) {
+          if (family === candidate.family ? size >= candidate.size : family !== 'embeddinggemma-2') continue
+        }
+        candidate = { host, model, loaded, family, size, busy }
+      }
+    }
+    return candidate
+  }
+
+  private async warmEmbedder(): Promise<void> {
+    if (this.warming || Date.now() < this.nextWarmup || !this.tuning.adaptiveReasoning) return
+    const controller = new AbortController()
+    this.warming = controller
+    try {
+      // Let the triggering request reserve its generation slot and memory first.
+      await setImmediateAsync(undefined, { signal: controller.signal })
+      const candidate = this.findEmbedder('cold')
+      if (!candidate) return
+      const { host, model } = candidate
+      const lifetime = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)])
+      await this.load.useSpareCapacity(host, lifetime, async signal => {
+        // The inventory or permissions may have changed while waiting for capacity.
+        if (candidate.busy && this.findEmbedder('cold')?.model !== model) return
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+        await this.classifier.warm(host, model.name, this.discovery, deadline)
+      })
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        this.nextWarmup = Date.now() + 30_000
+        logger.debug({ err }, 'Embedding warm-up skipped or failed')
+      }
+    } finally {
+      this.warming = undefined
+    }
+  }
+
   private async selectCached(
     task: 'chat' | 'responses' | 'embeddings',
     reqBody: Record<string, unknown>,
@@ -312,6 +414,23 @@ export class RequestRouter {
     await this._performOnRequestScan()
     if (signal?.aborted) return null
     const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, task)
+    let needsWarmup = false
+    if (task !== 'embeddings') finalAnalysis.native ??= false
+    if (task !== 'embeddings' && finalAnalysis.clientThinking === undefined) {
+      if (reqBody.model === 'auto-fast') finalAnalysis.effort = 'minimal'
+      else if (this.tuning.adaptiveReasoning && reqBody.model === 'auto' && !forcedModel) {
+        const text = latestUserText(reqBody).slice(0, 2048).trim()
+        const candidate = text ? this.findEmbedder('resident') : undefined
+        if (candidate?.loaded) {
+          finalAnalysis.decision = await this.classifier.classify(candidate.host, candidate.loaded, text,
+            this.load, this.tuning.decisionTimeout, signal)
+          if (signal?.aborted) return null
+          finalAnalysis.effort = finalAnalysis.decision.effort
+        } else {
+          needsWarmup = !!text
+        }
+      }
+    }
     const model = this._resolveRequestModel(forcedModel ?? reqBody.model) || 'auto'
     logger.debug({ model, originalModel, forced: !!forcedModel, ...finalAnalysis }, 'Routing analysis')
 
@@ -323,9 +442,10 @@ export class RequestRouter {
       throw err
     }
     if (forcedModel) this._tagForced(result)
+    if (needsWarmup && result?.length && !signal?.aborted) void this.warmEmbedder()
 
     // Cache successful routing for reuse by similar follow-up requests.
-    if (result && result.length > 0 && !forcedModel) {
+    if (result && result.length > 0 && !forcedModel && this.canCacheRanking(reqBody)) {
       this._routingCacheSet(this._cheapRoutingCacheKey(reqBody)!, result)
       const convKey = this._conversationCacheKey(reqBody)
       if (convKey) this._conversationCacheSet(convKey, result)
@@ -594,6 +714,7 @@ export class RequestRouter {
   /** Signal-cache peek: returns cached candidates for a similar request without
    *  running RequestAnalyzer. Returns null on miss. */
   peekSignalCache(reqBody: Record<string, unknown>): RoutingCandidate[] | null {
+    if (!this.canCacheRanking(reqBody)) return null
     const key = this._cheapRoutingCacheKey(reqBody)
     if (!key) return null
     const cached = this.#routingCache.get(key)
@@ -637,6 +758,7 @@ export class RequestRouter {
    * accepted because running threads rarely change model needs mid-conversation.
    */
   peekCachedRouting(reqBody: Record<string, unknown>): RoutingCandidate[] | null {
+    if (!this.canCacheRanking(reqBody)) return null
     const key = this._conversationCacheKey(reqBody)
     if (!key) return null
     const cached = this.#conversationCache.get(key)
@@ -691,7 +813,7 @@ export class RequestRouter {
       return this._selectVirtual(model, analysis, options)
     }
     try {
-      return this._selectConcrete(model, options)
+      return this._selectConcrete(model, analysis, options)
     } catch (err) {
       const routerErr = err as RouterError
       if (routerErr.code === 'MODEL_NOT_FOUND' && this.fallbackToAuto) {
@@ -711,7 +833,7 @@ export class RequestRouter {
     options: SelectionOptions = {},
   ): RoutingCandidate[] | null {
     const nodes = this.discovery.getNodes()
-    const candidates: RoutingCandidate[] = []
+    let candidates: RoutingCandidate[] = []
     const pressure = cloudUsagePressure(cloudUsageStore.get())
     const profile = TaskProfile.from(analysis, alias)
     const { decisionOnly = false, maxCriteria = 0 } = options
@@ -743,11 +865,33 @@ export class RequestRouter {
         if (analysis.needsAudio && !caps.supportsAudio) continue
         if (alias === 'auto-think' && !caps.supportsThinking) continue
         if (!fitsContext(caps.contextLength, analysis)) continue
-        candidates.push(this._buildCandidate(nodeHost, node, modelName, modelInfo, analysis, profile, pressure))
+        const plan = this.planFor(node, modelInfo, analysis)
+        if (this.tuning.adaptiveContext && caps.contextLength > 0 && plan &&
+            Math.max(analysis.explicitContext ?? 0, plan.input + analysis.maxOutputTokens) > caps.contextLength) continue
+        candidates.push(this._buildCandidate(nodeHost, node, modelName, modelInfo, analysis, profile, pressure, plan))
       }
     }
 
     if (candidates.length === 0) return null
+    const requested = analysis.clientThinking
+    if (!decisionOnly && requestsThinking(requested)) {
+      // Older servers can omit capability metadata. Keep pass-through as a
+      // fallback when no eligible model advertises support for thinking.
+      const capable = candidates.filter(({ modelInfo: { profile } }) => {
+        const values = profile.thinking?.values
+        return Array.isArray(values) && values.length ? values.some(requestsThinking) : profile.supportsThinking
+      })
+      if (capable.length) candidates = capable
+      if (typeof requested === 'string') {
+        const matching = capable.filter(({ modelInfo: { profile } }) => {
+          const values = profile.thinking?.values
+          if (!Array.isArray(values)) return false
+          // OpenAI compatibility also accepts named efforts on boolean models.
+          return values.includes(requested) || (!analysis.native && values.includes(true) && !values.some(v => typeof v === 'string'))
+        })
+        if (matching.length) candidates = matching
+      }
+    }
     candidates.sort((a, b) => b.score - a.score)
     annotateRanking(candidates)
     logger.debug(
@@ -763,6 +907,7 @@ export class RequestRouter {
 
   private _selectConcrete(
     model: string,
+    analysis: AnalysisResult,
     options: SelectionOptions = {},
   ): RoutingCandidate[] | null {
     const nodes = this.discovery.getNodes()
@@ -783,7 +928,8 @@ export class RequestRouter {
       } else if (modelInfo.profile.supportsDecision) {
         continue
       }
-      candidates.push(this._buildCandidate(nodeHost, node, model, modelInfo, NEUTRAL_ANALYSIS, profile, pressure))
+      const request = analysis.effort || this.tuning.adaptiveContext || this.tuning.predictiveRouting ? analysis : NEUTRAL_ANALYSIS
+      candidates.push(this._buildCandidate(nodeHost, node, model, modelInfo, request, profile, pressure))
     }
 
     if (candidates.length === 0) {
@@ -836,6 +982,14 @@ export class RequestRouter {
     return candidates
   }
 
+  private planFor(node: NodeInfo, model: ModelInfo, analysis: AnalysisResult) {
+    if (analysis.native === undefined) return
+    const localSnapshot = !node.cloud && !model.profile.isRemote && node.loaded !== null
+    const loaded = localSnapshot ? node.loaded?.models.find(m => m.name === model.name &&
+      (!m.expiresAt || m.expiresAt > Date.now())) : undefined
+    return planInference(model, analysis, loaded, localSnapshot && !loaded, this.tuning.adaptiveContext && localSnapshot)
+  }
+
   /** Single scoring entry point: every candidate list is built through here. */
   private _buildCandidate(
     nodeHost: string,
@@ -845,25 +999,33 @@ export class RequestRouter {
     analysis: AnalysisResult,
     profile: TaskProfile,
     pressure: number,
+    plan = this.planFor(node, modelInfo, analysis),
   ): RoutingCandidate {
+    const remote = node.cloud || !!modelInfo.profile.isRemote
     const rationale = scoreCandidate({
+      plan,
+      predictive: this.tuning.predictiveRouting,
+      adaptiveContext: this.tuning.adaptiveContext,
       modelInfo,
       profile,
       analysis,
       isCloud: node.cloud,
       utilization: this.load.getUtilization(nodeHost),
-      warm: computeWarmSignal(modelInfo, node.models, node.cloud),
+      warm: plan && this.tuning.predictiveRouting
+        ? { value: 0, detail: '' }
+        : computeWarmSignal(modelInfo, node.models, remote),
       eviction: computeEvictionSignal(
         modelInfo,
         node.models,
         node.loaded,
-        this.discovery.getNodeMemory(nodeHost).bytes,
-        node.cloud,
+        this.memoryBudget(nodeHost),
+        remote,
         Date.now(),
         this.discovery.getNodeLoadedLimit(nodeHost) ?? Infinity,
+        plan?.numCtx ?? analysis.explicitContext,
       ),
       cloudUsagePressure: pressure,
     })
-    return { nodeHost, modelName, modelInfo, score: rationale.total, rationale }
+    return { nodeHost, modelName, modelInfo, score: rationale.total, rationale, plan }
   }
 }

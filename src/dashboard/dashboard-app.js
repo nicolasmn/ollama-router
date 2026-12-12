@@ -35,7 +35,7 @@ class DashboardSummary extends LitElement {
       ['nodes', 'green', 'Nodes online', 'Online', online, html`<small>/ ${totalNodes}</small>`],
       ['models', 'blue', 'Total models', 'Models', totalModels],
       ['activity', totalReqs ? 'yellow' : 'blue', 'Active requests', 'Active', totalReqs],
-      ['latency', latCls(avgLat), 'Avg. latency', 'Avg. latency', avgLat ? fmt.duration(avgLat) : '—'],
+      ['latency', latCls(avgLat), 'Avg. time to first token', 'Avg. TTFT', avgLat ? fmt.duration(avgLat) : '—'],
       ['speed', avgTps ? 'blue' : 'muted', 'Avg. throughput', 'Avg. speed', fmt.tps(avgTps), html`<small>tok/s</small>`],
     ]
 

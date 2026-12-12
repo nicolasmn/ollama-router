@@ -10,6 +10,10 @@ const sections = {
     fields: [
       { key: 'maxConcurrentPerNode', label: 'Concurrent requests per node', help: 'Maximum simultaneous requests on each local node. Cloud nodes have no cap.', unit: 'requests' },
       { key: 'inferenceTimeout', label: 'Inference timeout', help: 'How long to wait for a response or the next chunk. Set to 0 to disable.', unit: 'seconds', scale: 1000, min: 0 },
+      { key: 'adaptiveReasoning', label: 'Adaptive reasoning for auto', help: 'Estimate effort from up to 2,048 characters of the latest user request. While a local EmbeddingGemma model loads in the background, auto uses the built-in rules. Explicit settings take priority.', toggle: true },
+      { key: 'decisionTimeout', label: 'Decision timeout', help: 'Use the built-in request analysis if EmbeddingGemma takes longer.', unit: 'ms' },
+      { key: 'adaptiveContext', label: 'Adaptive context', help: 'Prefer a suitable loaded context. Local Ollama chat and generate requests can also adjust the window when the client leaves it unset.', toggle: true },
+      { key: 'predictiveRouting', label: 'Route by predicted duration', help: 'Use estimated completion time in scoring. When off, virtual models still learn from requests and show estimates.', toggle: true },
       { key: 'fallbackToAuto', label: 'Automatic model fallback', help: 'Use auto routing when a requested model is unknown.', toggle: true },
     ],
   },

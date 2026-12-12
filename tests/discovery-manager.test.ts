@@ -39,6 +39,8 @@ describe('DiscoveryManager.buildModelProfile', () => {
   it('detects embedding models', () => {
     const profile = dm.buildModelProfile({ capabilities: ['embedding'] })
     expect(profile.isEmbedding).toBe(true)
+    const remote = dm.buildModelProfile({ capabilities: ['embedding'], remote_model: 'embeddinggemma-2:270m' })
+    expect(remote.isRemote).toBe(true)
   })
 
   it('detects thinking models', () => {
@@ -324,11 +326,11 @@ describe('DiscoveryManager – markNodeUnreachable', () => {
 })
 
 describe('DiscoveryManager – updateModelMetrics', () => {
-  it('records first latency and tps verbatim', () => {
+  it('records decode speed without persisting redundant response latency', () => {
     const dm = makePopulatedDm('gemma4:e4b')
     dm.updateModelMetrics('http://node-a:11434', 'gemma4:e4b', 800, 12)
     const m = dm.inventory.get('http://node-a:11434')!.models.get('gemma4:e4b')!
-    expect(m.recentLatency).toBe(800)
+    expect(m).not.toHaveProperty('recentLatency')
     expect(m.recentTps).toBe(15)
     expect(m.totalRequests).toBe(1)
   })
@@ -338,10 +340,8 @@ describe('DiscoveryManager – updateModelMetrics', () => {
     dm.updateModelMetrics('http://node-a:11434', 'gemma4:e4b', 800, 12)
     dm.updateModelMetrics('http://node-a:11434', 'gemma4:e4b', 200, 40)
     const m = dm.inventory.get('http://node-a:11434')!.models.get('gemma4:e4b')!
-    expect(m.recentLatency).not.toBe(800)
-    expect(m.recentLatency).not.toBe(200)
-    expect(m.recentLatency).toBeGreaterThan(200)
-    expect(m.recentLatency).toBeLessThan(800)
+    expect(m.recentTps).toBeGreaterThan(15)
+    expect(m.recentTps).toBeLessThan(200)
     expect(m.totalRequests).toBe(2)
   })
 
@@ -441,7 +441,7 @@ describe('DiscoveryManager – mergeInventory', () => {
 
     const merged = dm.inventory.get('http://node-a:11434')!
     expect(merged.activeRequests).toBe(3)
-    expect(merged.models.get('gemma4:e4b')!.recentLatency).toBe(600)
+    expect(merged.models.get('gemma4:e4b')!.recentTps).toBe(25)
     expect(merged.models.get('gemma4:e4b')!.totalRequests).toBe(1)
 
     dm.updateModelMetrics('http://node-a:11434', 'gemma4:e4b', 600, 15, undefined, { ttftMs: 300, loadMs: 7_000 })
@@ -540,11 +540,14 @@ describe('metrics-store', () => {
       const path = makeTmpPath()
       const nodes = makeNodes({
         'http://node-a:11434': {
-          'gemma4:e4b': { recentLatency: 250, recentTps: 18.5, recentTtft: 210, recentLoadMs: 8_000, failures: 0 },
-          'gemma4:26b': { recentLatency: 800, recentTps: 6.2, recentTtft: 1_500, recentLoadMs: 12_000, systemoneMaxCriteria: 64, failures: 1 },
+          'gemma4:e4b': {
+            recentTps: 18.5, recentTtft: 210, recentLoadMs: 8_000, failures: 0,
+            workloads: { long: { promptTps: 520, output: { high: 260 } } },
+          },
+          'gemma4:26b': { recentTps: 6.2, recentTtft: 1_500, recentLoadMs: 12_000, systemoneMaxCriteria: 64, failures: 1 },
         },
         'http://node-b:11434': {
-          'nomic-embed-text:latest': { recentLatency: 50, recentTps: 0, recentTtft: 0, recentLoadMs: 0, failures: 0 },
+          'nomic-embed-text:latest': { totalRequests: 1, recentTps: 0, recentTtft: 0, recentLoadMs: 0, failures: 0 },
         },
       })
 
@@ -555,7 +558,7 @@ describe('metrics-store', () => {
       const nodeA = metrics.get('http://node-a:11434')!
       expect(nodeA).toBeInstanceOf(Map)
       expect(nodeA.get('gemma4:e4b')).toEqual({
-        recentLatency: 250,
+        workloads: { long: { promptTps: 520, output: { high: 260 } } },
         recentTps: 18.5,
         recentTtft: 210,
         recentLoadMs: 8_000,
@@ -566,7 +569,7 @@ describe('metrics-store', () => {
         lastRoutingEndpoint: null,
         measuredFootprint: 0,
       })
-      expect(nodeA.get('gemma4:26b')).toMatchObject({ recentLatency: 800, failures: 1, systemoneMaxCriteria: 64 })
+      expect(nodeA.get('gemma4:26b')).toMatchObject({ recentTtft: 1500, failures: 1, systemoneMaxCriteria: 64 })
       expect(knownNodes).toContain('http://node-a:11434')
       expect(knownNodes).toContain('http://node-b:11434')
     })
@@ -586,8 +589,8 @@ describe('metrics-store', () => {
       const path = makeTmpPath()
       const nodes = makeNodes({
         'http://node-a:11434': {
-          'cold-model': { recentLatency: 0, recentTps: 0, failures: 0 },
-          'warm-model': { recentLatency: 300, recentTps: 10, failures: 0 },
+          'cold-model': { recentTtft: 0, recentTps: 0, failures: 0 },
+          'warm-model': { recentTtft: 300, recentTps: 10, failures: 0 },
         },
       })
       saveMetrics(path, nodes)
@@ -607,7 +610,7 @@ describe('metrics-store', () => {
       const path = makeTmpPath()
       const nodes = makeNodes({
         'http://node-cold:11434': {
-          'model-a': { recentLatency: 0, recentTps: 0, failures: 0 },
+          'model-a': { recentTtft: 0, recentTps: 0, failures: 0 },
         },
       })
       saveMetrics(path, nodes)
@@ -619,7 +622,7 @@ describe('metrics-store', () => {
       const path = join(TMP, 'subdir', 'deep', 'metrics.json')
       const nodes = makeNodes({
         'http://node-a:11434': {
-          'gemma4:e4b': { recentLatency: 100, recentTps: 5, failures: 0 },
+          'gemma4:e4b': { recentTtft: 100, recentTps: 5, failures: 0 },
         },
       })
       expect(() => saveMetrics(path, nodes)).not.toThrow()
@@ -631,14 +634,14 @@ describe('metrics-store', () => {
       const path = makeTmpPath()
       const nodes1 = makeNodes({
         'http://node-a:11434': {
-          'gemma4:e4b': { recentLatency: 100, recentTps: 5, failures: 0 },
+          'gemma4:e4b': { recentTtft: 100, recentTps: 5, failures: 0 },
         },
       })
       saveMetrics(path, nodes1)
 
       const nodes2 = makeNodes({
         'http://node-b:11434': {
-          'gemma4:26b': { recentLatency: 700, recentTps: 7, failures: 2 },
+          'gemma4:26b': { recentTtft: 700, recentTps: 7, failures: 2 },
         },
       })
       saveMetrics(path, nodes2)
@@ -652,10 +655,10 @@ describe('metrics-store', () => {
       const path = makeTmpPath()
       const nodes = makeNodes({
         'http://node-a:11434': {
-          'gemma4:e4b': { recentLatency: 100, recentTps: 5, failures: 0 },
+          'gemma4:e4b': { recentTtft: 100, recentTps: 5, failures: 0 },
         },
         'http://node-cold:11434': {
-          'cold-model': { recentLatency: 0, recentTps: 0, failures: 0 },
+          'cold-model': { recentTtft: 0, recentTps: 0, failures: 0 },
         },
       })
       saveMetrics(path, nodes)

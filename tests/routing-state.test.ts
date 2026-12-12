@@ -65,6 +65,25 @@ describe('LoadManager', () => {
     expect(lm.getMaxConcurrentPerNode()).toBe(3)
   })
 
+  it('defers background work on a full node and yields its slot to new requests', async () => {
+    lm.setMaxConcurrentPerNode(1)
+    lm.incrementLoad('node-a')
+    const controller = new AbortController()
+    const started = jest.fn()
+    const job = lm.useSpareCapacity('node-a', controller.signal, async signal => {
+      started()
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    })
+    expect(started).not.toHaveBeenCalled()
+    lm.decrementLoad('node-a')
+    await new Promise(resolve => setImmediate(resolve))
+    expect(started).toHaveBeenCalledTimes(1)
+    expect(lm.canAcceptRequest('node-a')).toBe(true)
+    lm.incrementLoad('node-a')
+    await job
+    expect(lm.getCurrentLoad('node-a')).toBe(1)
+  })
+
   it('computes utilization per node', () => {
     lm.incrementLoad('node-a')
     expect(lm.getUtilization('node-a')).toBeCloseTo(1 / 3, 6)

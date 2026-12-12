@@ -53,6 +53,7 @@ describe('dashboard settings', () => {
     expect((await fetch(url)).status).toBe(403)
     expect((await fetch(url, { method: 'PATCH' })).status).toBe(403)
     for (const input of [
+      { decisionTimeout: 0 }, { adaptiveReasoning: 'yes' }, { predictiveRouting: false, adaptiveContext: 1 },
       { maxConcurrentPerNode: 0 }, { fallbackToAuto: 'false' }, { inferenceTimeout: -1 },
       { maxConcurrentPerNode: 8, OLLAMA_CLOUD_API_KEY: 'example' }, { discoveryInterval: 2 ** 31 },
     ]) {
@@ -65,7 +66,10 @@ describe('dashboard settings', () => {
   })
 
   it('applies edits live, reloads overrides at startup, and restores defaults', async () => {
-    const edits = { autoDiscover: false, networkScanInterval: 7000, maxConcurrentPerNode: 1, inferenceTimeout: 0 }
+    const edits = {
+      autoDiscover: false, networkScanInterval: 7000, maxConcurrentPerNode: 1, inferenceTimeout: 0,
+      adaptiveReasoning: true, predictiveRouting: true, adaptiveContext: true, decisionTimeout: 350,
+    }
     const { load, discovery } = application.managers
     load.incrementLoad('node')
     const response = await patch(edits)
@@ -81,6 +85,21 @@ describe('dashboard settings', () => {
     expect(application.managers.load.getMaxConcurrentPerNode()).toBe(1)
     expect((await patch(defaults)).status).toBe(200)
     expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toEqual({})
+  })
+
+  it('applies settings while background work is waiting for capacity', async () => {
+    const { load, discovery } = application.managers
+    load.setMaxConcurrentPerNode(1)
+    load.incrementLoad('node')
+    let started = false
+    const queued = load.useSpareCapacity('node', AbortSignal.timeout(5000), async () => { started = true })
+    const edits = { maxConcurrentPerNode: 2, networkScanInterval: 7000 }
+    const response = await patch(edits)
+    await queued
+    expect(response.status).toBe(200)
+    expect(started).toBe(true)
+    expect(discovery.networkScanInterval).toBe(7000)
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toMatchObject(edits)
   })
 
   it('retains the running configuration when a save fails', async () => {

@@ -2,7 +2,15 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createLogger } from './logger.js'
 
-export interface RouterSettings {
+export const tuningDefaults = {
+  adaptiveReasoning: false,
+  decisionTimeout: 200,
+  adaptiveContext: false,
+  predictiveRouting: false,
+}
+export type TuningSettings = typeof tuningDefaults
+
+export interface RouterSettings extends TuningSettings {
   maxConcurrentPerNode: number
   fallbackToAuto: boolean
   inferenceTimeout: number

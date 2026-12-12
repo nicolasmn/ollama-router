@@ -44,6 +44,10 @@ const endpoints = {
   systemone: 'activity',
 }
 
+function totalTime(request) {
+  return request.queueWaitMs + request.executionTimeMs || request.latency || 0
+}
+
 export class RequestPanel extends LitElement {
   static properties = {
     requests: { attribute: false },
@@ -89,8 +93,9 @@ export class RequestPanel extends LitElement {
   }
 
   renderRequestRow(request) {
-    const { status, requestId, endpointType, latency, queueWaitMs, createdAt, finishedAt } = request
+    const { status, requestId, endpointType, createdAt, finishedAt } = request
     const active = status === 'running' || status === 'waiting'
+    const elapsed = active ? Math.max(0, Date.now() - (createdAt || Date.now())) : totalTime(request)
     const tone = { success: 'green', waiting: 'yellow', running: 'blue' }[status] || 'red'
     const selected = this.drawerOpen && this.selectedRequestId === requestId
     const error = requestInlineError(request)
@@ -121,10 +126,7 @@ export class RequestPanel extends LitElement {
           </span>
           <span class="badge status-badge b-${tone}">${fmt.status(status)}</span>
           <span class="timing">
-            ${status === 'waiting'
-              ? html`<span>Waiting ${fmt.duration(Math.max(0, Date.now() - (createdAt || Date.now())))}</span>`
-              : queueWaitMs > 0 ? html`<span>Queue ${fmt.duration(queueWaitMs)}</span>` : ''}
-            ${latency > 0 ? html`<span>${icon('clock', 13)} ${fmt.duration(latency)}</span>` : ''}
+            ${elapsed > 0 ? html`<span>${icon('clock', 13)} ${fmt.duration(elapsed)}</span>` : ''}
             <span class="muted">${fmt.ago(finishedAt || createdAt)}</span>
           </span>
           ${active ? '' : html`<span class="request-open">${icon('right', 17)}</span>`}
@@ -469,7 +471,7 @@ export class UnifiedRequestDrawer extends LitElement {
           </span>
         </button>
         <div class="cand-detail">
-          ${isOpen ? renderRoutingRationale(candidate, this.request?.candidates?.[0]) : ''}
+          ${isOpen ? renderRoutingRationale(candidate, this.request?.candidates?.[0], attempt) : ''}
         </div>
       </div>
     `
@@ -495,23 +497,23 @@ export class UnifiedRequestDrawer extends LitElement {
 
   renderLatencyTimeline(r) {
     if (!r) return ''
-    const total = r.latency || 0
+    const total = totalTime(r)
     if (total <= 0) return ''
     const parts = []
     const queue = Math.max(0, r.queueWaitMs || 0)
     const load = Math.max(0, r.modelLoadMs || 0)
-    const exec = Math.max(0, r.executionTimeMs || total - queue - load)
+    const exec = Math.max(0, total - queue - load)
     const add = (label, value, color) => {
       if (value <= 0 || total <= 0) return
       const pct = Math.max(2, (value / total) * 100) // minimum width
       parts.push({ label, value, pct, color })
     }
-    add('Queue', queue, 'var(--accent)')
+    add('Routing', queue, 'var(--accent)')
     add('Load', load, 'var(--warning, #f59e0b)')
     add('Exec', exec, 'var(--success, #10b981)')
     if (parts.length === 0) return ''
     return html`
-      <div class="latency-timeline" title="Queue + Load + Exec = Total latency">
+      <div class="latency-timeline" title="Routing + Load + Exec = Total time">
         ${parts.map(
           (p) => html`
             <div
@@ -559,7 +561,7 @@ export class UnifiedRequestDrawer extends LitElement {
             ? html`<span class="section-count">${rows.length} candidates</span>`
             : ''}
         </div>
-        ${renderDecisionSummary(candidates)}
+        ${renderDecisionSummary(candidates, this.request.decision)}
         ${renderScoreMatrix(candidates, candidates[0] ? this.candidateKey(candidates[0].modelName, candidates[0].nodeHost) : '')}
         <div class="candidate-list">
           ${rows.map(({ candidate, attempt }, rowIndex) => {
@@ -591,9 +593,9 @@ export class UnifiedRequestDrawer extends LitElement {
         <div class="metadata-compact">
           <div class="metadata-row">
             <div class="metadata-col">
-              <div class="metadata-label">Latency</div>
+              <div class="metadata-label">Total time</div>
               <div class="metadata-value">
-                ${fmt.duration(r.latency)}
+                ${fmt.duration(totalTime(r))}
               </div>
               ${this.renderLatencyTimeline(r)}
             </div>
@@ -607,7 +609,7 @@ export class UnifiedRequestDrawer extends LitElement {
           <div class="metadata-row">
             <div class="metadata-col">
               <div class="metadata-label">Tokens in</div>
-              <div class="metadata-value">${r.tokensPrompt ?? '—'}</div>
+              <div class="metadata-value">${r.tokensPrompt ?? (r.analysis?.estimatedInputTokens ? '~' + r.analysis.estimatedInputTokens : '—')}</div>
             </div>
             <div class="metadata-col">
               <div class="metadata-label">Tokens out</div>
@@ -623,17 +625,6 @@ export class UnifiedRequestDrawer extends LitElement {
             <div class="metadata-col">
               <div class="metadata-label">Stream</div>
               <div class="metadata-value">${r.stream ? 'Yes' : 'No'}</div>
-            </div>
-          </div>
-          <div class="metadata-row span-all">
-            <div class="metadata-col">
-              <div class="metadata-label">Model load</div>
-              <div class="metadata-value">
-                ${r.modelLoadMs > 0 ? fmt.duration(r.modelLoadMs) : '—'}
-                ${r.modelLoadMs > 0
-                  ? html`<span class="muted">time to load model into memory</span>`
-                  : ''}
-              </div>
             </div>
           </div>
         </div>

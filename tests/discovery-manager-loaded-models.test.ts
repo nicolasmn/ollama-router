@@ -46,7 +46,7 @@ function mockUpstream(ps: () => ReturnType<typeof reply>) {
 
 const psBody = {
   models: [
-    { name: 'gemma4:e2b-mlx', model: 'gemma4:e2b-mlx', size: 7.4 * GB, size_vram: 7.4 * GB, expires_at: EXPIRES },
+    { name: 'gemma4:e2b-mlx', model: 'gemma4:e2b-mlx', size: 7.4 * GB, size_vram: 7.4 * GB, context_length: 8192, expires_at: EXPIRES },
   ],
 }
 
@@ -61,13 +61,13 @@ describe('DiscoveryManager — /api/ps probing', () => {
   beforeEach(() => { mockRequest.mockReset() })
 
   it('stores loaded models and learns the measured footprint', async () => {
-    mockUpstream(() => reply(200, psBody))
+    mockUpstream(() => reply(200, { models: [{ ...psBody.models[0], digest: 'abc' }] }))
     const dm = makeDm()
     await dm.performProbe({ skipPersist: true })
     const node = dm.inventory.get(HOST)!
     expect(node.reachable).toBe(true)
     expect(node.loaded?.models).toEqual([
-      { name: 'gemma4:e2b-mlx', size: 7.4 * GB, sizeVram: 7.4 * GB, expiresAt: Date.parse(EXPIRES) },
+      { name: 'gemma4:e2b-mlx', digest: 'abc', size: 7.4 * GB, sizeVram: 7.4 * GB, contextLength: 8192, expiresAt: Date.parse(EXPIRES) },
     ])
     expect(node.loaded!.updatedAt).toBeGreaterThan(0)
     expect(node.models.get('gemma4:e2b-mlx')!.measuredFootprint).toBe(7.4 * GB)
@@ -250,7 +250,7 @@ describe('GET /admin/inventory — loaded-model state', () => {
       expect(node.loadedLimit).toBe(3)
       expect(node.loaded.updatedAt).toBeGreaterThan(0)
       expect(node.loaded.models).toEqual([
-        { name: 'gemma4:e2b-mlx', size: 7.4 * GB, sizeVram: 7.4 * GB, expiresAt: Date.parse(EXPIRES) },
+        { name: 'gemma4:e2b-mlx', size: 7.4 * GB, sizeVram: 7.4 * GB, contextLength: 8192, expiresAt: Date.parse(EXPIRES) },
       ])
       expect(node.models['gemma4:e2b-mlx'].measuredFootprint).toBe(7.4 * GB)
       expect(node.models['gpt-oss:20b'].measuredFootprint).toBe(0)

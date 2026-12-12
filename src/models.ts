@@ -1,5 +1,7 @@
 // models.ts - Core data types for nodes, models, and profiles
 
+import type { Workloads } from './inference-plan.js'
+
 /** Upstream Ollama /api/show reasoning-effort metadata, passed through verbatim. */
 export interface ThinkingMetadata {
   values: Array<string | boolean>
@@ -16,6 +18,7 @@ export interface ModelProfileData {
   supportsThinking?: boolean
   supportsDecision?: boolean
   isEmbedding?: boolean
+  isRemote?: boolean
   architecture?: string
   embeddingDim?: number
   thinking?: ThinkingMetadata
@@ -31,6 +34,7 @@ export class ModelProfile {
   supportsThinking: boolean
   supportsDecision: boolean
   isEmbedding: boolean
+  isRemote?: boolean
   architecture: string
   embeddingDim: number
   thinking?: ThinkingMetadata
@@ -45,6 +49,7 @@ export class ModelProfile {
     this.supportsThinking = data.supportsThinking ?? false
     this.supportsDecision = data.supportsDecision ?? false
     this.isEmbedding = data.isEmbedding ?? false
+    if (data.isRemote) this.isRemote = true
     this.architecture = data.architecture ?? ''
     this.embeddingDim = data.embeddingDim ?? 0
     this.thinking = data.thinking
@@ -77,7 +82,6 @@ export interface ModelInfoJSON {
   family: string
   size: number
   profile: ModelProfileData
-  recentLatency: number
   recentTps: number
   /** EMA of time to first token, ms; 0 = not yet measured. */
   recentTtft?: number
@@ -94,9 +98,13 @@ export interface ModelInfoJSON {
 /** A model currently resident in a node's memory, as reported by GET /api/ps. */
 export interface LoadedModel {
   name: string
+  digest?: string
   /** Actual in-memory bytes (weights + KV cache). */
   size: number
   sizeVram: number
+  contextLength?: number
+  /** Dispatch estimate, awaiting confirmation from /api/ps. */
+  pending?: boolean
   /** Epoch ms when Ollama will unload the model; 0 = unknown. */
   expiresAt: number
 }
@@ -123,7 +131,7 @@ export interface NodeMemoryLearning {
 }
 
 export class ModelInfo {
-  recentLatency = 0
+  workloads?: Workloads
   recentTps = 0
   /** Time to first token and load duration in ms; zero until measured. */
   recentTtft = 0
