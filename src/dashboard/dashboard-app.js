@@ -5,6 +5,7 @@ import './components/node-card.js'
 import './components/requests.js'
 import './components/dashboard-navigation.js'
 import { readPreferences, preferencesKey } from './components/dashboard-preferences.js'
+import { icon } from './components/icons.js'
 import { fmt, latCls, summarizePayload } from './components/dashboard-utils.js'
 
 class DashboardSummary extends LitElement {
@@ -29,60 +30,33 @@ class DashboardSummary extends LitElement {
   }
 
   render() {
+    const { online, totalNodes, totalModels, totalReqs, avgLat, avgTps } = this.summary
+    const metrics = [
+      ['nodes', 'green', 'Nodes online', 'Online', online, html`<small>/ ${totalNodes}</small>`],
+      ['models', 'blue', 'Total models', 'Models', totalModels],
+      ['activity', totalReqs ? 'yellow' : 'blue', 'Active requests', 'Active', totalReqs],
+      ['latency', latCls(avgLat), 'Avg. latency', 'Avg. latency', avgLat ? fmt.duration(avgLat) : '—'],
+      ['speed', avgTps ? 'blue' : 'muted', 'Avg. throughput', 'Avg. speed', fmt.tps(avgTps), html`<small>tok/s</small>`],
+    ]
+
     return html`
-      <div class="summary">
-        <div class="stat">
-          <div class="stat-label">Nodes Online</div>
-          <div class="stat-val green">${this.summary.online || '—'}</div>
-          <div class="stat-sub">of ${this.summary.totalNodes} configured</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">Total Models</div>
-          <div class="stat-val blue">${this.summary.totalModels || '—'}</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">Active Requests</div>
-          <div
-            class="stat-val ${this.summary.totalReqs > 0 ? 'yellow' : 'blue'}"
-          >
-            ${this.summary.totalReqs || 0}
+      <dl class="summary">
+        ${metrics.map(([name, tone, label, shortLabel, value, unit]) => html`
+          <div class="stat ${tone}">
+            <dt title=${label}>
+              <span class="stat-icon">${icon(name, 19)}</span>
+              <span class="stat-label">${label}</span>
+              <span class="stat-short" aria-hidden="true">${shortLabel}</span>
+            </dt>
+            <dd>${value}${unit}</dd>
           </div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">Average Latency</div>
-          <div
-            class="stat-val ${this.summary.avgLat > 0
-              ? latCls(this.summary.avgLat)
-              : 'muted'}"
-          >
-            ${fmt.duration(this.summary.avgLat)}
-          </div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">
-            Average <abbr title="Tokens Per Second">TPS</abbr>
-          </div>
-          <div
-            class="stat-val ${this.summary.avgTps > 0
-              ? 'blue'
-              : 'muted stat-val-empty'}"
-          >
-            ${fmt.tps(this.summary.avgTps)}
-          </div>
-        </div>
-      </div>
+        `)}
+      </dl>
     `
   }
 }
 
 globalThis.customElements.define('dashboard-summary', DashboardSummary)
-
-const connectionLabels = {
-  connected: 'Live',
-  reconnecting: 'Reconnecting…',
-  disconnected: 'Error',
-  connecting: 'Connecting…',
-}
 
 export class RouterDashboard extends LitElement {
   static properties = {
@@ -90,6 +64,7 @@ export class RouterDashboard extends LitElement {
     dirtySettingsSections: { state: true },
     preferences: { state: true },
     wsState: { state: true },
+    nodeSearch: { state: true },
     payload: { state: true },
     selectedRequestId: { state: true },
     drawerOpen: { state: true },
@@ -118,6 +93,7 @@ export class RouterDashboard extends LitElement {
       if (event.key === preferencesKey || event.key === null) this.preferences = readPreferences()
     }
     this.wsState = 'connecting'
+    this.nodeSearch = ''
     this.payload = { timestamp: 0, nodes: {}, requests: [], scan: {}, cloudUsage: null }
     this.selectedRequestId = null
     this.drawerOpen = false
@@ -147,6 +123,8 @@ export class RouterDashboard extends LitElement {
     globalThis.addEventListener('hashchange', this._navigate)
     globalThis.addEventListener('storage', this._syncPreferences)
     this.connect()
+    globalThis.addEventListener('scroll', this.updateSection, { passive: true })
+    globalThis.addEventListener('hashchange', this.updateSection)
     // Listen for force-model-set from node-card children (bubbled)
     this.addEventListener('force-model-set', (e) => {
       this._forceOverride = { model: e.detail.model, expiresAt: e.detail.expiresAt }
@@ -160,8 +138,43 @@ export class RouterDashboard extends LitElement {
     super.disconnectedCallback()
     globalThis.removeEventListener('hashchange', this._navigate)
     globalThis.removeEventListener('storage', this._syncPreferences)
+    globalThis.removeEventListener('scroll', this.updateSection)
+    globalThis.removeEventListener('hashchange', this.updateSection)
+    this.sectionObserver?.disconnect()
     if (this.retryTimer) clearTimeout(this.retryTimer)
+    clearTimeout(this.rescanTimer)
+    clearInterval(this.#hydrateTimer)
     if (this.ws) this.ws.close()
+  }
+
+  firstUpdated() {
+    this.nav = this.querySelector('.section-nav')
+    this.requestsSection = this.querySelector('#requests')
+    this.nodesSection = this.querySelector('#nodes')
+    this.sectionObserver = new ResizeObserver(this.updateSection)
+    this.sectionObserver.observe(this.querySelector('main'))
+    this.sectionObserver.observe(this.requestsSection)
+  }
+
+  updateSection = () => {
+    if (!this.nav?.offsetWidth) return
+    const { innerHeight, scrollY, location } = globalThis
+    const threshold = innerHeight * 0.3
+    const requestsTop = this.requestsSection.getBoundingClientRect().top
+    const nodesTop = this.nodesSection.getBoundingClientRect().top
+    const atBottom = scrollY + innerHeight >= this.ownerDocument.documentElement.scrollHeight - 1
+    let current = '#overview'
+    if (scrollY > 0) {
+      // Short lists can put both anchors at the same final scroll position.
+      if (atBottom && requestsTop > 0 && location.hash === '#requests') current = '#requests'
+      else if (atBottom || nodesTop <= threshold) current = '#nodes'
+      else if (requestsTop <= threshold) current = '#requests'
+    }
+    if (this.nav.querySelector('[aria-current]')?.hash === current) return
+    for (const link of this.nav.children) {
+      if (link.hash === current) link.setAttribute('aria-current', 'location')
+      else link.removeAttribute('aria-current')
+    }
   }
 
   connect() {
@@ -171,6 +184,7 @@ export class RouterDashboard extends LitElement {
     this.ws.onopen = () => { this.wsState = 'connected' }
 
     this.ws.onclose = () => {
+      if (!this.isConnected) return
       this.wsState = 'reconnecting'
       this.retryTimer = setTimeout(() => this.connect(), 3000)
     }
@@ -188,8 +202,7 @@ export class RouterDashboard extends LitElement {
             this.selectedRequestId &&
             !this.requests.some((request) => request.requestId === this.selectedRequestId)
           ) {
-            this.selectedRequestId = null
-            this.drawerOpen = false
+            this.closeDrawer()
           }
         }
       } catch {
@@ -213,13 +226,12 @@ export class RouterDashboard extends LitElement {
   get scanStatus() {
     const scan = this.payload.scan || {}
     if (!Number.isFinite(scan.lastScanAgo)) return 'Last scan unavailable'
-    if (scan.lastScanAgo === -1) return 'Never scanned'
+    if (scan.lastScanAgo < 0) return 'Never scanned'
+    if (scan.lastScanAgo < 1000) return 'Scanned just now'
     return `Scanned ${this._formatTime(scan.lastScanAgo)} ago`
   }
 
   _formatTime(ms) {
-    if (ms < 0) return 'never'
-    if (ms < 1000) return 'now'
     const sec = Math.floor(ms / 1000)
     if (sec < 60) return `${sec}s`
     const min = Math.floor(sec / 60)
@@ -251,24 +263,26 @@ export class RouterDashboard extends LitElement {
   openRequest(requestId) {
     this.selectedRequestId = requestId
     this.drawerOpen = true
-    this.#scheduleHydration(0)
+    this.#scheduleHydration()
   }
 
   closeDrawer() {
     this.drawerOpen = false
+    this.selectedRequestId = null
     if (this.#hydrateTimer) {
       clearInterval(this.#hydrateTimer)
       this.#hydrateTimer = null
     }
   }
 
-  async #scheduleHydration(delayMs = 0) {
+  async #scheduleHydration() {
     if (this.#hydrateTimer) {
       clearInterval(this.#hydrateTimer)
       this.#hydrateTimer = null
     }
+    const requestId = this.selectedRequestId
     await this.#hydrateSelected()
-    if (!this.drawerOpen) return
+    if (!this.drawerOpen || this.selectedRequestId !== requestId || this.#hydrateTimer) return
     // Keep the open drawer fresh (streaming captures, attempt updates). The
     // single-entry REST response is small compared to the full list.
     this.#hydrateTimer = setInterval(() => {
@@ -300,6 +314,7 @@ export class RouterDashboard extends LitElement {
 
   onRescanClick = async () => {
     if (this.scanInProgress) return
+    clearTimeout(this.rescanTimer)
     this.scanInProgress = true
     this.rescanMessage = ''
     try {
@@ -310,10 +325,10 @@ export class RouterDashboard extends LitElement {
       if (!response.ok) throw new Error(`Scan failed: ${response.statusText}`)
       const result = await response.json()
       this.rescanMessage = `Scan complete: ${result.nodeCount} nodes found`
-      setTimeout(() => { this.rescanMessage = '' }, 3000)
+      this.rescanTimer = setTimeout(() => { this.rescanMessage = '' }, 3000)
     } catch (err) {
       this.rescanMessage = `Scan error: ${err.message}`
-      setTimeout(() => { this.rescanMessage = '' }, 5000)
+      this.rescanTimer = setTimeout(() => { this.rescanMessage = '' }, 5000)
     } finally {
       this.scanInProgress = false
     }
@@ -323,8 +338,8 @@ export class RouterDashboard extends LitElement {
     if (this._clearingOverride) return
     this._clearingOverride = true
     try {
-      await fetch('/admin/force-model', { method: 'DELETE' })
-      this._forceOverride = null
+      const response = await fetch('/admin/force-model', { method: 'DELETE' })
+      if (response.ok) this._forceOverride = null
     } catch {
       // WS will sync state on next tick anyway
     } finally {
@@ -358,61 +373,76 @@ export class RouterDashboard extends LitElement {
           ?disabled=${this._clearingOverride}
           @click=${this._clearForceOverride}
           title="Cancel forced model override"
-        >✕ Cancel</button>
+        >Cancel</button>
       </div>
     `
   }
 
   renderScanControls() {
+    const scanning = this.scanInProgress || this.payload.scan?.inProgress
     return html`
       <div class="scan-status">
         <span class="scan-text">${this.scanStatus}</span>
-        <button type="button" class="rescan-btn ${this.scanInProgress ? 'scanning' : ''}"
-          @click=${this.onRescanClick} ?disabled=${this.scanInProgress}
-          title="Trigger immediate network scan">
-          <span class="rescan-icon" aria-hidden="true">↻</span>
-          <span class="rescan-label">${this.scanInProgress ? 'Scanning...' : 'Rescan'}</span>
+        <button
+          class="rescan-btn"
+          @click=${this.onRescanClick}
+          ?disabled=${scanning}
+          title="Scan the network for nodes"
+        >
+          ${icon('rescan', 17)} ${scanning ? 'Scanning…' : 'Rescan'}
         </button>
-        ${this.rescanMessage ? html`<span class="rescan-message">${this.rescanMessage}</span>` : nothing}
-      </div>`
+        <div role="status" class="rescan-message ${this.rescanMessage.startsWith('Scan error') ? 'red' : 'green'}">${this.rescanMessage}</div>
+      </div>
+    `
   }
 
   render() {
-    const connectionLabel = connectionLabels[this.wsState]
     const settingsOpen = this.settingsSection != null
-    const visibleNodes = this.preferences.showOfflineNodes ? this.nodes : this.nodes.filter(node => node.reachable)
-    const summary = this.summary
-    const cloudUsage = this.payload.cloudUsage ?? null
+    const nodes = this.preferences.showOfflineNodes ? this.nodes : this.nodes.filter(node => node.reachable)
+    const query = this.nodeSearch.trim().toLowerCase()
+    const updatedAt = this.payload.timestamp ? new Date(this.payload.timestamp).toLocaleTimeString() : ''
+    const live = this.wsState === 'connected'
+    const status = {
+      connected: 'Live',
+      connecting: 'Connecting…',
+      reconnecting: 'Reconnecting…',
+      disconnected: 'Disconnected',
+    }
 
     return html`
-      <header>
-        <div class="logo">
-          <img
-            class="logo-icon"
-            src="/dashboard-assets/logo.svg"
-            alt="Ollama Router"
-            width="32"
-            height="32"
-          />
-          <h1>Ollama Router</h1>
-        </div>
-        <dashboard-navigation
-          .section=${this.settingsSection}
-          .dirtySections=${this.dirtySettingsSections}
-          .scanControls=${this.renderScanControls()}
-        ></dashboard-navigation>
-        <div class="ws-status" role="status" aria-label="Connection status" title=${connectionLabel}>
-          <span class="dot ${this.wsState}" aria-hidden="true"></span>
-          <span class="ws-status-label">${connectionLabel}</span>
+      <header id="dashboard">
+        <div class="topbar" id="overview">
+          <div class="logo">
+            <img src="/dashboard-assets/logo.svg" alt="" width="34" height="34" />
+            Ollama Router
+          </div>
+          <dashboard-navigation
+            .section=${this.settingsSection}
+            .dirtySections=${this.dirtySettingsSections}
+            .scanControls=${this.renderScanControls()}
+          ></dashboard-navigation>
+          <div class="connection">
+            ${updatedAt ? html`
+              <span class="updated">
+                ${icon('clock', 15)}
+                Updated ${updatedAt}
+              </span>` : ''}
+            <span class="ws-status ${live ? 'live' : ''}" role="status" title=${status[this.wsState]}>
+              <span class="ws-status-label">${status[this.wsState]}</span>
+            </span>
+          </div>
         </div>
       </header>
 
       <main ?hidden=${settingsOpen}>
+        <div class="overview">
+          <h1>Dashboard</h1>
+          ${this.renderScanControls()}
+        </div>
         ${this._renderForceOverrideBanner()}
+        <dashboard-summary .summary=${this.summary}></dashboard-summary>
 
-        <dashboard-summary .summary=${summary}></dashboard-summary>
-
-        <request-panel
+        <request-panel id="requests"
           .requests=${this.requests}
           .pageSize=${this.preferences.requestsPerPage}
           .showPreviews=${this.preferences.showRequestPreviews}
@@ -421,26 +451,49 @@ export class RouterDashboard extends LitElement {
           @request-selected=${this.handleRequestSelected}
         ></request-panel>
 
-        <div class="nodes">
-          ${visibleNodes.length
-            ? repeat(visibleNodes, node => node.host,
-                (node) =>
-                  html`<node-card
-                    .node=${node}
-                    .forcedModel=${this._forceOverride?.model ?? null}
-                    .cloudUsage=${node.cloud ? cloudUsage : null}
-                  ></node-card>`,
-              )
-            : html`<div class="empty">${this.nodes.length ? 'Offline nodes are hidden by your display preferences.' : 'No nodes configured.'}</div>`}
-        </div>
-
-        <div class="footer">
-          Last update:
-          ${this.payload.timestamp
-            ? new Date(this.payload.timestamp).toLocaleTimeString()
-            : '—'}
-        </div>
+        <section id="nodes" class="inventory" aria-labelledby="nodes-title">
+          <div class="inventory-head">
+            <h2 id="nodes-title">Nodes <span class="count">${nodes.length}${query ? ' total' : ''}</span></h2>
+            ${nodes.length || query ? html`
+              <label class="node-search">
+                ${icon('search', 16)}
+                <input type="search" aria-label="Search nodes and models"
+                  placeholder="Search nodes or models" .value=${this.nodeSearch}
+                  @input=${e => { this.nodeSearch = e.target.value }} />
+              </label>` : ''}
+          </div>
+          <div class="nodes">
+            ${repeat(nodes, node => node.host, node => html`
+              <node-card
+                .node=${node}
+                .query=${query}
+                .forcedModel=${this._forceOverride?.model ?? null}
+                .cloudUsage=${node.cloud ? this.payload.cloudUsage : null}
+              ></node-card>
+            `)}
+            ${!nodes.length && this.nodes.length ? html`
+              <div class="empty panel">Offline nodes are hidden by your display preferences.</div>
+            ` : !nodes.length ? html`
+              <div class="empty panel">
+                <span class="empty-icon">${icon('nodes', 26)}</span>
+                <strong>${this.payload.timestamp ? 'No nodes found' : 'Waiting for inventory'}</strong>
+                ${this.payload.timestamp ? html`<p>Start Ollama on your network, then rescan to discover nodes.</p>` : ''}
+              </div>` : query ? html`
+                <div class="empty panel no-results">
+                  <strong>No matching nodes or models</strong>
+                  <button @click=${() => { this.nodeSearch = '' }}>Clear search</button>
+                </div>` : ''}
+          </div>
+        </section>
+        ${updatedAt ? html`
+          <footer>Updated ${updatedAt}</footer>` : ''}
       </main>
+
+      <nav class="section-nav" aria-label="Dashboard sections" ?hidden=${settingsOpen}>
+        <a href="#overview">${icon('overview', 19)} Overview</a>
+        <a href="#requests">${icon('activity', 19)} Requests</a>
+        <a href="#nodes">${icon('nodes', 19)} Nodes</a>
+      </nav>
 
       ${this._visitedSettings ? html`<main class="settings-main" ?hidden=${!settingsOpen}>
         <settings-view .section=${this.settingsSection ?? 'routing'} .preferences=${this.preferences}

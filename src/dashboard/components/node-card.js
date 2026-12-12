@@ -1,10 +1,12 @@
 import { LitElement, html, svg } from 'lit'
 
+import { icon } from './icons.js'
 import { fmt, latCls, renderCaps } from './dashboard-utils.js'
 
 export class NodeCard extends LitElement {
   static properties = {
     node: { attribute: false },
+    query: { attribute: false },
     forcedModel: { attribute: false },
     cloudUsage: { attribute: false },
     _removing: { state: true },
@@ -17,6 +19,7 @@ export class NodeCard extends LitElement {
     _cloudError: { state: true },
     _cloudMutating: { state: true },
     _collapsed: { state: true },
+    _searchCollapsed: { state: true },
     _forcingModel: { state: true },
     _forceError: { state: true },
     _togglingModel: { state: true },
@@ -25,6 +28,8 @@ export class NodeCard extends LitElement {
   constructor() {
     super()
     this.node = null
+    this.query = ''
+    this._searchCollapsed = false
     this.forcedModel = null
     this.cloudUsage = null
     this._removing = false
@@ -45,14 +50,16 @@ export class NodeCard extends LitElement {
   }
 
   _toggleCollapsed() {
-    this._collapsed = !this._collapsed
+    if (this.query) this._searchCollapsed = !this._searchCollapsed
+    else this._collapsed = !this._collapsed
   }
 
   createRenderRoot() {
     return this
   }
 
-  updated(changedProps) {
+  willUpdate(changedProps) {
+    if (changedProps.has('query')) this._searchCollapsed = false
     if (changedProps.has('node') && this.node && !this._collapseInitialized) {
       this._collapseInitialized = true
       this._collapsed = !this.node.reachable
@@ -68,6 +75,7 @@ export class NodeCard extends LitElement {
 
   async _onRemove() {
     if (this._removing || !this.node) return
+    if (!globalThis.confirm(`Remove ${this.node.host} from inventory?`)) return
     this._removing = true
     this._removeError = ''
     try {
@@ -171,6 +179,7 @@ export class NodeCard extends LitElement {
 
   async _removeModel(name) {
     if (this._cloudMutating) return
+    if (!globalThis.confirm(`Remove ${name} from the cloud node?`)) return
     this._cloudMutating = true
     try {
       const res = await fetch(
@@ -307,6 +316,7 @@ export class NodeCard extends LitElement {
             : ''}
           <select
             class="cloud-add-select"
+            aria-label="Add cloud model"
             ?disabled=${this._cloudMutating || this._cloudLoading}
             @change=${this._onDropdownChange}
           >
@@ -356,9 +366,10 @@ export class NodeCard extends LitElement {
     `
   }
 
-  _renderModelTable(models, { isCloud, isEmbedding, isDecision, activeNames }) {
+  _renderModelTable(models, { isCloud, isEmbedding, isDecision }) {
     if (models.length === 0) return ''
     const tpsHeader = isEmbedding ? 'Dim' : isDecision ? 'OPTS' : 'TPS'
+    const modelType = isEmbedding ? 'Embedding' : isDecision ? 'Decision' : 'Chat'
     const tableClasses = [
       isCloud ? 'cloud-table' : '',
       isEmbedding ? 'embed-table' : '',
@@ -367,7 +378,7 @@ export class NodeCard extends LitElement {
       .join(' ')
     return html`
       <div class="models-wrap">
-        <table class="${tableClasses}">
+        <table class="${tableClasses}" aria-label="${modelType} models on ${this.node.host}">
           <colgroup>
             <col class="c-model" />
             ${isCloud ? '' : html`<col class="c-size" />`}
@@ -381,25 +392,25 @@ export class NodeCard extends LitElement {
           </colgroup>
           <thead>
             <tr>
-              <th>Model</th>
-              ${isCloud ? '' : html`<th>Size</th>`}
-              <th>Params</th>
-              <th>Ctx</th>
-              <th title="Time to first token (EMA over recent requests)">TTFT</th>
-              <th
+              <th scope="col">Model</th>
+              ${isCloud ? '' : html`<th scope="col">Size</th>`}
+              <th scope="col">Params</th>
+              <th scope="col">Ctx</th>
+              <th scope="col" title="Time to first token (EMA over recent requests)">TTFT</th>
+              <th scope="col"
                 title=${isDecision
                   ? 'Max SystemOne choice criteria per question, learned from upstream caps'
                   : 'Decoding speed (tokens/s), excluding model load'}
                 >${tpsHeader}</th
               >
-              <th>Req/Fails</th>
-              <th>Last used</th>
-              <th></th>
+              <th scope="col">Req/Fails</th>
+              <th scope="col">Last used</th>
+              <th scope="col">Actions</th>
             </tr>
           </thead>
           <tbody>
             ${models.map((model) =>
-              this._renderModelRow(model, { isCloud, isEmbedding, isDecision }),
+              this._renderModelRow(model, { isCloud, isEmbedding, isDecision, tpsHeader }),
             )}
           </tbody>
         </table>
@@ -407,7 +418,7 @@ export class NodeCard extends LitElement {
     `
   }
 
-  _renderModelRow(model, { isCloud, isEmbedding, isDecision }) {
+  _renderModelRow(model, { isCloud, isEmbedding, isDecision, tpsHeader }) {
     return html`
       <tr
         class="${model.activeRequests > 0
@@ -417,7 +428,7 @@ export class NodeCard extends LitElement {
           ? 'model-forced'
           : ''}"
       >
-        <td class="td-model">
+        <th scope="row" class="td-model">
           <div class="model-name">
             ${this.forcedModel === model.name
               ? html`<span
@@ -434,13 +445,16 @@ export class NodeCard extends LitElement {
               : ''}
             ${model.name}
           </div>
-          <div class="model-fam">${model.family || '\u2014'}</div>
-          <div class="model-caps">${renderCaps(model.profile)}</div>
-        </td>
-        ${isCloud ? '' : html`<td class="mono">${fmt.bytes(model.size)}</td>`}
-        <td class="mono">${fmt.params(model.profile?.parameters)}</td>
-        <td class="mono">${fmt.ctx(model.profile?.contextLength)}</td>
-        <td>
+          <div class="model-info">
+            ${model.family ? html`<span class="model-fam">${model.family}</span>` : ''}
+            ${renderCaps(model.profile)}
+            ${model.disabled ? html`<span class="cap">Disabled</span>` : ''}
+          </div>
+        </th>
+        ${isCloud ? '' : html`<td class="mono" data-label="Size">${fmt.bytes(model.size)}</td>`}
+        <td class="mono" data-label="Params">${fmt.params(model.profile?.parameters)}</td>
+        <td class="mono" data-label="Context">${fmt.ctx(model.profile?.contextLength)}</td>
+        <td data-label="TTFT">
           ${(() => {
             const hasTtft = model.recentTtft > 0
             const latencyMs = hasTtft ? model.recentTtft : model.recentLatency
@@ -452,7 +466,7 @@ export class NodeCard extends LitElement {
             >`
           })()}
         </td>
-        <td class="mono">
+        <td class="mono" data-label=${tpsHeader}>
           ${(() => {
             if (isEmbedding) return model.profile?.embeddingDim || '\u2014'
             if (isDecision) {
@@ -468,14 +482,14 @@ export class NodeCard extends LitElement {
               >`
           })()}
         </td>
-        <td class="mono">
+        <td class="mono" data-label="Req/Fails">
           ${model.totalRequests || 0}<span class="muted">/</span
           ><span class="${model.failures > 0 ? 'bad' : 'muted'}"
             >${model.failures || 0}</span
           >
         </td>
         <td
-          class="mono muted"
+          class="mono muted" data-label="Last used"
           title="${model.lastRoutedAt
             ? new Date(model.lastRoutedAt).toLocaleString()
             : 'Never used'}"
@@ -519,6 +533,7 @@ export class NodeCard extends LitElement {
                       <path d="M4 14 V 9 a 3 3 0 0 1 3 -3 h 5" />
                       <polyline points="9 3 12 6 9 9" />
                     </svg>
+                    <span>${this.forcedModel === model.name ? 'Cancel' : 'Use next'}</span>
                   </button>
                 `}
             <button
@@ -547,6 +562,7 @@ export class NodeCard extends LitElement {
                   ? svg`<polygon points="7 4 20 12 7 20 7 4" />`
                   : svg`<rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" />`}
               </svg>
+              <span>${model.disabled ? 'Enable' : 'Disable'}</span>
             </button>
             ${isCloud
               ? html`
@@ -556,7 +572,7 @@ export class NodeCard extends LitElement {
                     ?disabled=${this._cloudMutating}
                     @click=${() => this._removeModel(model.name)}
                   >
-                    ✕
+                    ${icon('close', 15)} <span>Remove</span>
                   </button>
                 `
               : ''}
@@ -575,7 +591,14 @@ export class NodeCard extends LitElement {
     }
     const effectiveModels =
       Object.keys(liveModels).length > 0 ? liveModels : this._lastKnownModels
-    const models = Object.values(effectiveModels)
+    const allModels = Object.values(effectiveModels)
+    const hostShort = this.node.host.replace(/^https?:\/\//, '')
+    const hostMatches = this.node.host.toLowerCase().includes(this.query)
+    const models = hostMatches ? allModels : allModels.filter(
+      model => model.name.toLowerCase().includes(this.query),
+    )
+    this.hidden = !hostMatches && !models.length
+    const collapsed = this.query ? this._searchCollapsed : this._collapsed
     const chatModels = models.filter(
       (m) => !m.profile?.isEmbedding && !m.profile?.supportsDecision,
     )
@@ -583,28 +606,26 @@ export class NodeCard extends LitElement {
       (m) => m.profile?.supportsDecision && !m.profile?.isEmbedding,
     )
     const embeddingModels = models.filter((m) => m.profile?.isEmbedding)
-    const hostShort = this.node.host.replace(/^https?:\/\//, '')
     const isCloud = !!this.node.cloud
-    const activeNames = new Set(models.map((m) => m.name))
-    const cardStateClass = this.node.reachable ? 'ok' : 'err'
+    const activeNames = new Set(allModels.map((m) => m.name))
     const plan = this.cloudUsage?.plan ?? null
     const canWake = !this.node.reachable && !!this.node.mac && !isCloud
 
-    const cloudBadgeLabel = plan ? `☁️  Cloud ・${plan}` : '☁️  Cloud'
+    const cloudBadgeLabel = plan ? `Cloud · ${plan}` : 'Cloud'
     const cloudBadgeCls =
       plan === 'Max' ? 'b-purple' : plan === 'Pro' ? 'b-green' : 'b-blue'
 
     return html`
-      <div class="node-card ${cardStateClass}">
+      <div class="node-card">
         <div class="node-header">
           <button
             class="node-summary"
             type="button"
-            aria-expanded=${!this._collapsed}
+            aria-expanded=${!collapsed}
             @click=${this._toggleCollapsed}
           >
             <div class="node-title">
-              <div class="node-dot ${this.node.reachable ? 'ok' : 'err'}"></div>
+              ${icon(isCloud ? 'cloud' : 'nodes', 19)}
               <span class="node-host">${hostShort}</span>
             </div>
             <div class="node-badges">
@@ -613,10 +634,10 @@ export class NodeCard extends LitElement {
                     >${cloudBadgeLabel}</span
                   >`
                 : ''}
-              <span class="badge ${this.node.reachable ? 'b-green' : 'b-red'}">
+              <span class="badge node-state ${this.node.reachable ? 'b-green' : 'b-red'}">
                 ${this.node.reachable ? 'Online' : 'Offline'}
               </span>
-              ${this.node.activeRequests > 0
+              ${isCloud && this.node.activeRequests > 0
                 ? html`<span class="badge b-blue"
                     >${this.node.activeRequests} active</span
                   >`
@@ -626,7 +647,7 @@ export class NodeCard extends LitElement {
                     class="badge ${this.node.atCapacity ? 'b-red' : ''}"
                   >
                     ${this.node.activeRequests || 0}/${this.node
-                      .maxConcurrentRequests}
+                      .maxConcurrentRequests} active
                   </span>`
                 : ''}
               <span class="badge">
@@ -649,12 +670,6 @@ export class NodeCard extends LitElement {
                       ? html`<span class="node-action-spinner"></span>`
                       : html`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`}
                   </button>
-                  ${this._wakeError
-                    ? html`<span class="wake-error">${this._wakeError}</span>`
-                    : ''}
-                  ${this._wakeSuccess
-                    ? html`<span class="wake-success">Packet sent!</span>`
-                    : ''}
                 `
               : ''}
             ${!isCloud
@@ -687,17 +702,13 @@ export class NodeCard extends LitElement {
                           <path d="M9 6V4h6v2" />
                         </svg>`}
                   </button>
-                  ${this._removeError
-                    ? html`<span class="remove-error"
-                        >${this._removeError}</span
-                      >`
-                    : ''}
                 `
               : ''}
             <button
+              aria-expanded=${!collapsed}
               class="node-action-btn node-action-collapse"
               type="button"
-              aria-label=${this._collapsed ? 'Expand node' : 'Collapse node'}
+              aria-label=${collapsed ? 'Expand node' : 'Collapse node'}
               @click=${this._toggleCollapsed}
             >
               <svg
@@ -710,8 +721,7 @@ export class NodeCard extends LitElement {
                 stroke-linecap="round"
                 stroke-linejoin="round"
                 aria-hidden="true"
-                style="transition: transform 0.2s; transform: rotate(${this
-                  ._collapsed
+                style="transition: transform 0.2s; transform: rotate(${collapsed
                   ? '-90deg'
                   : '0deg'})"
               >
@@ -721,18 +731,22 @@ export class NodeCard extends LitElement {
           </div>
         </div>
 
-        ${this._collapsed
+        ${this._wakeError || this._removeError || this._wakeSuccess
+          ? html`<div role="status" class="node-feedback ${this._wakeSuccess ? 'green' : 'red'}">
+              ${this._wakeError || this._removeError || 'Wake packet sent'}
+            </div>` : ''}
+        ${collapsed
           ? ''
           : html`
               ${this._forceError
-                ? html`<div class="force-error-banner">
+                ? html`<div role="alert" class="node-feedback red">
                     ${this._forceError}
                   </div>`
                 : ''}
               ${models.length === 0 && !isCloud
                 ? html`
                     <div class="node-empty-state">
-                      <span class="node-empty-icon">📢</span>
+                      ${icon('models', 24)}
                       <span class="node-empty-text">No models discovered</span>
                       <span class="node-empty-sub">
                         ${this.node.reachable
@@ -747,7 +761,6 @@ export class NodeCard extends LitElement {
                           isCloud,
                           isEmbedding: false,
                           isDecision: false,
-                          activeNames,
                         })
                       : ''}
                     ${decisionModels.length > 0
@@ -759,7 +772,6 @@ export class NodeCard extends LitElement {
                             isCloud,
                             isEmbedding: false,
                             isDecision: true,
-                            activeNames,
                           })}
                         `
                       : ''}
@@ -771,7 +783,6 @@ export class NodeCard extends LitElement {
                           ${this._renderModelTable(embeddingModels, {
                             isCloud,
                             isEmbedding: true,
-                            activeNames,
                           })}
                         `
                       : ''}

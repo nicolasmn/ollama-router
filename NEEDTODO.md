@@ -1,3 +1,2 @@
 - Mark in-flight requests as failed or aborted when their node drops offline.
 - Verify whether upstream Ollama supports hard cancellation of running inference.
-- Filter recent requests by clicking the running, waiting and failed badges.
