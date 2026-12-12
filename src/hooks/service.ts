@@ -1,29 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
 import { createLogger } from '../logger.js'
 import type { NodeInfo } from '../models.js'
-import { execute, HookError, parseHook, publicHook, scripts, type Hook, type Policy } from './actions.js'
+import { execute, HookError, parseHook, publicHook, scripts, type Policy } from './actions.js'
 import { HookBus, type Batch } from './bus.js'
 import { changes, eventTypes, matchingEvent, snapshot, type Inventory, type ObservedEvent, type Payload } from './events.js'
+import { HookStore, type Entry, type Run } from './store.js'
 
 const logger = createLogger('hooks')
 const retryMs = [5000, 15000, 60000]
 
-interface Run {
-  payload: Payload
-  attempts: number
-  status: 'pending' | 'running' | 'retrying' | 'success' | 'failed' | 'cancelled'
-  error?: string
-  duration?: number
-  next: number
-}
-interface Entry {
-  hook: Hook
-  jobs: Run[]
-  history: Run[]
-}
 type State = Entry[]
 
 function find(state: State, id: string) {
@@ -32,11 +17,17 @@ function find(state: State, id: string) {
   return entry
 }
 
+// Only the touched hook needs a new queue. Payloads and archived runs are immutable.
+function edit(state: State, entry: Entry) {
+  const draft = { ...entry, jobs: entry.jobs.map(job => ({ ...job })) }
+  state[state.indexOf(entry)] = draft
+  return draft
+}
+
 function archive(entry: Entry, run: Run) {
   // Retain full snapshots only when manual retry needs the original payload.
-  if (run.status !== 'failed') run.payload.inventory = { nodes: [], models: [] }
-  entry.history.unshift(run)
-  entry.history.length = Math.min(100, entry.history.length)
+  if (run.status !== 'failed') run.payload = { ...run.payload, inventory: { nodes: [], models: [] } }
+  entry.history = [run, ...entry.history.slice(0, 99)]
 }
 
 function summary({ payload, ...run }: Run) {
@@ -47,8 +38,7 @@ function summary({ payload, ...run }: Run) {
 function enqueue(entry: Entry, trigger: Payload['trigger'], inventory: Inventory, events: Payload['events'] = []) {
   const tail = entry.jobs.at(-1)
   if (trigger === 'change' && tail?.status === 'pending' && tail.payload.trigger === trigger) {
-    tail.payload.events.push(...events)
-    tail.payload.inventory = inventory
+    tail.payload = { ...tail.payload, inventory, events: [...tail.payload.events, ...events] }
     return tail.payload.deliveryId
   }
   const deliveryId = randomUUID()
@@ -62,6 +52,7 @@ function enqueue(entry: Entry, trigger: Payload['trigger'], inventory: Inventory
 /** Serialized, atomic state transitions. Only delivery runs concurrently, once per hook. */
 export class HookService {
   readonly events = new HookBus<ObservedEvent, Inventory>()
+  private store: HookStore
   private state: State = []
   private inventory?: Inventory
   private writes = Promise.resolve()
@@ -71,49 +62,37 @@ export class HookService {
   private stopped = false
   private unavailable = false
 
-  constructor(private file: string, private policy: Policy) {
+  constructor(file: string, private policy: Policy) {
+    this.store = new HookStore(file)
     this.events.subscribe(batch => this.dispatch(batch))
     try {
-      const state = JSON.parse(readFileSync(file, 'utf8'))
-      if (!Array.isArray(state)) throw new Error()
-      for (const entry of state) {
-        if (!entry.hook?.id || !Array.isArray(entry.jobs) || !Array.isArray(entry.history)) throw new Error()
+      this.state = this.store.load()
+      for (const entry of this.state) {
         for (const run of entry.jobs) if (run.status === 'running') run.status = 'retrying'
       }
-      this.state = state
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        this.unavailable = true
-        logger.error('Cannot load hook state. Hooks locked to preserve the file.')
-      }
-    }
-  }
-
-  private async persist(state: State) {
-    const temp = this.file + '.' + randomUUID() + '.tmp'
-    await mkdir(dirname(this.file), { recursive: true, mode: 0o700 })
-    try {
-      await writeFile(temp, JSON.stringify(state), { mode: 0o600, flag: 'wx', flush: true })
-      await rename(temp, this.file)
-    } finally {
-      await rm(temp, { force: true })
+    } catch {
+      this.unavailable = true
+      logger.error('Cannot load hook state. Hooks locked to preserve the files.')
     }
   }
 
   private change<T>(update: (draft: State) => T, onFailure: 'rollback' | 'retain' = 'rollback') {
     const result = this.writes.then(async () => {
       if (this.unavailable) throw new HookError('Hook storage unavailable. Check the server logs.')
-      const draft = structuredClone(this.state)
+      const draft = this.state.slice()
       const value = update(draft)
+      if (!this.unflushed && draft.length === this.state.length && draft.every((entry, i) => entry === this.state[i])) {
+        return value
+      }
       try {
-        await this.persist(draft)
+        await this.store.save(draft)
         this.unflushed = false
       } catch (error) {
         if (onFailure === 'rollback') throw error
-        // Discovery cannot replay a transition. Keep its jobs in order so the
-        // next successful snapshot includes them, even if no more models change.
+        // Neither a discovery transition nor a completed action can be replayed safely.
+        // Pause delivery until a later write includes this state.
         this.unflushed = true
-        logger.error('Failed to persist hook events. Retaining queued work in memory.')
+        logger.error('Failed to persist hook state. Retaining changes in memory.')
       }
       this.state = draft
       return value
@@ -134,13 +113,16 @@ export class HookService {
   }
 
   private async dispatch({ events, context: inventory, startup }: Batch<ObservedEvent, Inventory>) {
-    if (!this.state.length) return
+    // A first save can be in flight. Inspect subscriptions only after it commits.
     await this.change(state => {
       for (const entry of state) {
         if (!entry.hook.enabled) continue
-        if (startup && entry.hook.startup) enqueue(entry, 'startup', inventory)
+        const atStartup = startup && entry.hook.startup
         const matching = events.flatMap(event => matchingEvent(entry.hook, event) ?? [])
-        if (matching.length) enqueue(entry, 'change', inventory, matching)
+        if (!atStartup && !matching.length) continue
+        const target = edit(state, entry)
+        if (atStartup) enqueue(target, 'startup', inventory)
+        if (matching.length) enqueue(target, 'change', inventory, matching)
       }
     }, 'retain')
     this.pump()
@@ -191,13 +173,13 @@ export class HookService {
     const inventory = this.inventory
     if (!inventory) throw new HookError('Wait for initial discovery to finish.')
     const deliveryId = await this.change(state => {
-      const entry = find(state, id)
+      const entry = edit(state, find(state, id))
       if (trigger !== 'test' && !entry.hook.enabled) throw new HookError('Enable this hook first.')
       if (entry.jobs.length >= 100) throw new HookError('Too many queued executions.')
       if (trigger === 'retry') {
         const failed = entry.history.find(run => run.payload.deliveryId === retryId && run.status === 'failed')
         if (!failed) throw new HookError('Failed delivery not found.')
-        entry.history.splice(entry.history.indexOf(failed), 1)
+        entry.history = entry.history.filter(run => run !== failed)
         entry.jobs.push({ payload: failed.payload, attempts: 0, status: 'retrying', next: Date.now() })
         return failed.payload.deliveryId
       }
@@ -244,8 +226,8 @@ export class HookService {
   private async deliver(id: string, signal: AbortSignal) {
     const assignment = await this.change(state => {
       const entry = state.find(item => item.hook.id === id)
-      const run = entry?.jobs[0]
-      if (!entry || !run || signal.aborted) return
+      if (!entry?.jobs.length || signal.aborted) return
+      const run = edit(state, entry).jobs[0]
       run.status = 'running'
       run.attempts++
       return { hook: entry.hook, run }
@@ -261,9 +243,10 @@ export class HookService {
     }
     if (signal.aborted) return
     await this.change(state => {
-      const entry = state.find(item => item.hook.id === id)
-      const job = entry?.jobs[0]
-      if (!entry || !job || job.payload.deliveryId !== run.payload.deliveryId) return
+      const current = state.find(item => item.hook.id === id)
+      if (current?.jobs[0]?.payload.deliveryId !== run.payload.deliveryId) return
+      const entry = edit(state, current)
+      const job = entry.jobs[0]
       job.duration = Date.now() - start
       job.error = failure
       if (failure && job.attempts <= hook.retries) {
@@ -274,7 +257,7 @@ export class HookService {
         entry.jobs.shift()
         archive(entry, job)
       }
-    })
+    }, 'retain')
   }
 
   async stop() {

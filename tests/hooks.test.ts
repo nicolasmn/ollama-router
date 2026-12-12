@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals'
 import { createHmac } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -126,6 +126,101 @@ describe('hook delivery', () => {
       renameSync(file + '.backup', file)
     }
   }
+
+  it('delivers changes observed while the first hook and its initial sync are being saved', async () => {
+    const output = join(directory, 'capture')
+    install('(cat; echo) >> "' + output + '"')
+    const nodes = makeDiscovery({ [node]: {} }).getNodes()
+    service.observe(nodes)
+    await delay(0)
+    const saving = service.save({ ...script, sync: true })
+    // Let the save take its inventory snapshot, then change it before the async write finishes.
+    await Promise.resolve()
+    nodes.get(node)!.models.set('demo', model())
+    service.observe(nodes)
+    await saving
+    service.observe(nodes)
+    await waitFor(() => runs().length === 2 && runs().every(run => run.status === 'success'))
+    const payloads: Payload[] = readFileSync(output, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    expect(payloads.map(p => [p.trigger, p.inventory.models])).toEqual([['manual', []], ['change', ['demo']]])
+    expect(payloads[1].events[0]).toMatchObject({ type: 'model.added', model: 'demo' })
+  })
+
+  it('retries writing a completed delivery without replaying the action', async () => {
+    let calls = 0
+    let restore: (() => void) | undefined
+    server = await listen(async (req, res) => {
+      await text(req)
+      if (++calls === 1) restore = interruptStorage()
+      res.writeHead(204).end()
+    })
+    const url = serverUrl(server)
+    policy.origins.push(url)
+    service.observe(new Map())
+    await service.save({ ...script, sync: true, retries: 0, action: { type: 'webhook', url } })
+    await waitFor(() => runs()[0]?.status === 'success')
+    restore!()
+    await waitFor(() => JSON.parse(readFileSync(file, 'utf8'))[0].jobs.length === 0)
+    await service.stop()
+    service = new HookService(file, policy)
+    expect(runs()).toMatchObject([{ attempts: 1, status: 'success' }])
+    expect(calls).toBe(1)
+  })
+
+  it('migrates embedded history once and keeps failed payloads retryable across restarts', async () => {
+    const output = join(directory, 'capture')
+    install('cat > "' + output + '"')
+    const id = await service.save(script)
+    await service.stop()
+
+    const legacy = JSON.parse(readFileSync(file, 'utf8'))
+    const payload: Payload = {
+      deliveryId: 'original', timestamp: new Date().toISOString(), trigger: 'manual', events: [],
+      inventory: { nodes: [], models: ['previous-inventory'] },
+    }
+    legacy[0].history.push({ status: 'failed', attempts: 1, next: 0, payload })
+    writeFileSync(file, JSON.stringify(legacy))
+    service = new HookService(file, policy)
+    service.observe(new Map())
+    const other = await service.save({ ...script, name: 'Another hook' })
+    const history = file + '.history'
+    const [record] = readdirSync(history)
+    const archived = join(history, record)
+    const original = statSync(archived)
+    expect(original.mode & 0o777).toBe(0o600)
+    expect(readFileSync(file, 'utf8')).not.toContain('previous-inventory')
+    expect(JSON.parse(readFileSync(archived, 'utf8')).payload).toEqual(payload)
+
+    await service.run(other, 'manual')
+    await waitFor(() => service.list().hooks[1].runs[0]?.status === 'success')
+    expect(statSync(archived).ino).toBe(original.ino)
+    expect(statSync(archived).mtimeMs).toBe(original.mtimeMs)
+    await service.stop()
+    service = new HookService(file, policy)
+    service.observe(new Map())
+    await service.run(id, 'retry', payload.deliveryId)
+    await waitFor(() => runs()[0]?.status === 'success')
+    expect(JSON.parse(readFileSync(output, 'utf8'))).toEqual(payload)
+    expect(readdirSync(history)).not.toContain(record)
+    await service.remove(id)
+    await service.remove(other)
+    expect(readdirSync(history)).toEqual([])
+  })
+
+  it('retains the previous history if committing a manual retry fails', async () => {
+    install('exit 1')
+    service.observe(new Map())
+    const id = await service.save({ ...script, sync: true, retries: 0 })
+    await waitFor(() => runs()[0]?.status === 'failed')
+    const delivery = runs()[0].deliveryId
+    const restore = interruptStorage()
+    await expect(service.run(id, 'retry', delivery)).rejects.toThrow()
+    restore()
+    expect(runs()).toMatchObject([{ deliveryId: delivery, status: 'failed' }])
+    await service.stop()
+    service = new HookService(file, policy)
+    expect(runs()).toMatchObject([{ deliveryId: delivery, status: 'failed' }])
+  })
 
   it('retains ordered changes through a failed write and retries without another transition', async () => {
     const output = join(directory, 'capture')
