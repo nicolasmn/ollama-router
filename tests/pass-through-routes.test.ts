@@ -72,6 +72,30 @@ async function startInference(upstreamBase: string, model: string, selector: 'se
 }
 
 describe('native pass-through routes', () => {
+  it.each([
+    ['/api/pull', '{"error":"network error"}\n', 0],
+    ['/api/push', '{"error":"unauthorized"}', 0],
+    ['/api/create', '{"status":"success"}\r\n', 1],
+    ['/api/pull', '{"status":"success"}', 1],
+  ] as const)('forwards %s progress and checks the final record %s before probing', async (path, last, expected) => {
+    const progress = '{"status":"writing manifest"}\n'
+    upstreamServer = await listen(async (req, res) => {
+      await readJson(req)
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      res.write(progress + last.slice(0, 5))
+      res.end(last.slice(5))
+    })
+    const app = express()
+    const discovery = makeDiscovery({ [serverUrl(upstreamServer)]: {} })
+    const refresh = jest.spyOn(discovery, 'refreshAfterMutation')
+    setupOllamaRoutes(app, discovery)
+    routerServer = await listen(app)
+    const response = await postJson(serverUrl(routerServer), path, { model: 'demo' })
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe(progress + last)
+    expect(refresh).toHaveBeenCalledTimes(expected)
+  })
+
   it('sends a one-shot model override upstream before and after the routing cache is warm', async () => {
     const requested = 'original:latest'
     const forced = 'forced:latest'

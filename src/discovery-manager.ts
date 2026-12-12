@@ -60,6 +60,7 @@ export class DiscoveryManager {
   private probing?: Promise<void>
   private probeAgain = false
   private nodeProbes = new Map<string, Promise<void>>()
+  private pendingProfiles = new WeakSet<ModelInfo>()
   private inventoryUpdateHandler: ((inventory: Map<string, NodeInfo>) => void) | null
   private _pendingMetrics: Map<string, Map<string, PersistedModelMetrics>> | null
   private cloudUrl: string
@@ -563,43 +564,43 @@ export class DiscoveryManager {
       }
 
       const next = new Map<string, ModelInfo>()
-      const newModelNames: string[] = []
+      const profilesToFetch: ModelInfo[] = []
       for (const raw of apiModels) {
         const name = raw.name as string
         const old = node.models.get(name)
         const digest = typeof raw.digest === 'string' && raw.digest ? raw.digest : old?.digest
         const replaced = old?.digest && digest && old.digest !== digest
         const details = (raw.details ?? {}) as Record<string, unknown>
+        // Keep the last confirmed capabilities until /api/show describes the new digest.
         const model = old && !replaced ? old : new ModelInfo(
-          name, (details.family as string) ?? '', (raw.size as number) ?? 0, new ModelProfile(),
+          name, (details.family as string) ?? '', (raw.size as number) ?? 0, old?.profile ?? new ModelProfile(),
         )
         model.digest = digest
         model.lastSeen = Date.now()
         next.set(name, model)
-        if (!old || replaced) newModelNames.push(name)
+        if (!old || replaced) this.pendingProfiles.add(model)
+        if (this.pendingProfiles.has(model)) profilesToFetch.push(model)
       }
-      if (newModelNames.length > 0) {
-        await Promise.allSettled(newModelNames.map(async (name) => {
+      if (profilesToFetch.length > 0) {
+        await Promise.allSettled(profilesToFetch.map(async model => {
           try {
             const showResp = await request(`${host}/api/show`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name }),
+              body: JSON.stringify({ name: model.name }),
               headersTimeout: PROBE_HEADERS_TIMEOUT,
               bodyTimeout: MODEL_SHOW_BODY_TIMEOUT,
             })
             if (showResp.statusCode === 200) {
               const showData = await showResp.body.json()
-              const profile = this.buildModelProfile(showData)
-              const model = next.get(name)
-              if (model) {
-                model.profile = profile
-                if (!model.family && profile.architecture) model.family = profile.architecture
-              }
+              if (!showData || typeof showData !== 'object' || Array.isArray(showData) || 'error' in showData) return
+              model.profile = this.buildModelProfile(showData)
+              if (!model.family && model.profile.architecture) model.family = model.profile.architecture
+              this.pendingProfiles.delete(model)
             } else {
               await showResp.body.dump()
             }
-          } catch { /* keep default profile */ }
+          } catch { /* Retry this profile on the next successful tags probe. */ }
         }))
       }
       // Publish a complete node snapshot only after capability lookups have settled.

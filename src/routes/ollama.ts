@@ -4,6 +4,7 @@
 // /api/version: proxied from the first reachable node.
 // /api/pull, /api/delete, /api/copy, /api/create, /api/push: proxied to a single reachable node.
 import { request, type Dispatcher } from 'undici'
+import { Transform, type Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import pino from 'pino'
 import type { Application, Request, Response } from 'express'
@@ -371,6 +372,26 @@ function findNodeForModel(
   return null
 }
 
+// A progress stream can end with an error after the HTTP 200 has been sent.
+// Forward the bytes unchanged and retain only a bounded tail for the final status.
+async function forwardModelProgress(body: Readable, res: Response): Promise<boolean> {
+  const limit = 8192
+  let tail = ''
+  await pipeline(body, new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      tail = (tail + chunk.subarray(-limit).toString('utf8')).slice(-limit)
+      done(null, chunk)
+    },
+  }), res)
+  const last = tail.trimEnd()
+  try {
+    const result = JSON.parse(last.slice(last.lastIndexOf('\n') + 1))
+    return result?.status === 'success' && !result.error
+  } catch {
+    return false
+  }
+}
+
 async function proxyModelRequest(
   req: Request,
   res: Response,
@@ -395,8 +416,13 @@ async function proxyModelRequest(
     res.status(upstream.statusCode)
     const contentType = upstream.headers['content-type']
     if (contentType) res.setHeader('content-type', contentType)
-    await pipeline(upstream.body, res)
-    if (upstream.statusCode >= 200 && upstream.statusCode < 300) discoveryManager.refreshAfterMutation()
+    const ok = upstream.statusCode >= 200 && upstream.statusCode < 300
+    if (ok && endpoint !== '/api/copy' && endpoint !== '/api/delete') {
+      if (await forwardModelProgress(upstream.body, res)) discoveryManager.refreshAfterMutation()
+    } else {
+      await pipeline(upstream.body, res)
+      if (ok) discoveryManager.refreshAfterMutation()
+    }
   } catch (err) {
     logger.error({ err }, `${req.method} ${endpoint} upstream error`)
     if (!res.headersSent) res.status(503).json({ error: 'Upstream error' })
