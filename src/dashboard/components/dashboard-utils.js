@@ -90,10 +90,6 @@ export function endpointLabel(endpointType) {
   return 'Chat'
 }
 
-export function statusClass(status) {
-  return ['waiting', 'running', 'success', 'rejected', 'capacity', 'aborted'].includes(status) ? status : 'failed'
-}
-
 export function isCloudRequest(request) {
   if (request.selectedNode && request.selectedNode.includes('ollama.com')) return true
   if (request.selectedModel && request.selectedModel.includes('ollama.com')) return true
@@ -340,7 +336,7 @@ export function renderScoreMatrix(candidates, winnerKey) {
   const rows = visibleFactors(scored)
   const keyOf = (c) => `${c.modelName}@${c.nodeHost}`
   return html`
-    <div class="rd-matrix-wrap">
+    <div class="rd-matrix-wrap" role="region" aria-label="Candidate scores" tabindex="0">
       <table class="rd-matrix">
         <thead>
           <tr>

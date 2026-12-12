@@ -1,4 +1,6 @@
 import { LitElement, html } from 'lit'
+import { repeat } from 'lit/directives/repeat.js'
+import { icon } from './icons.js'
 
 import {
   MAX_VISIBLE_REQUESTS,
@@ -17,10 +19,10 @@ import {
   requestMetaItems,
   requestPreviewText,
   routeTarget,
-  statusClass,
 } from './dashboard-utils.js'
 
 async function terminateRequest(requestId) {
+  if (!globalThis.confirm('Terminate this request?')) return
   try {
     await fetch(`/admin/requests/${encodeURIComponent(requestId)}`, { method: 'DELETE' })
   } catch {
@@ -28,19 +30,18 @@ async function terminateRequest(requestId) {
   }
 }
 
-function requestSummaryBadges(requests = []) {
-  const running = requests.filter((r) => r.status === 'running').length
-  const waiting = requests.filter((r) => r.status === 'waiting').length
-  const failed = requests.filter(
-    (r) => r.status === 'failed' || r.status === 'rejected',
-  ).length
+const filters = {
+  All: () => true,
+  Running: r => r.status === 'running',
+  Waiting: r => r.status === 'waiting',
+  Failed: r => r.status === 'failed' || r.status === 'rejected',
+}
 
-  return html`
-    <span class="badge b-blue">${requests.length} tracked</span>
-    <span class="badge ${running > 0 ? 'b-yellow' : ''}">${running} running</span>
-    <span class="badge ${waiting > 0 ? 'b-yellow' : ''}">${waiting} waiting</span>
-    <span class="badge ${failed > 0 ? 'b-red' : ''}">${failed} failed</span>
-  `
+const endpoints = {
+  audio: 'audio',
+  embeddings: 'models',
+  completions: 'text',
+  systemone: 'activity',
 }
 
 export class RequestPanel extends LitElement {
@@ -52,6 +53,7 @@ export class RequestPanel extends LitElement {
     page: { state: true },
     pageSize: { type: Number },
     showPreviews: { type: Boolean },
+    filter: { state: true },
   }
 
   constructor() {
@@ -63,6 +65,7 @@ export class RequestPanel extends LitElement {
     this.drawerOpen = false
     this.collapsed = false
     this.page = 0
+    this.filter = 'All'
   }
 
   createRenderRoot() {
@@ -79,164 +82,137 @@ export class RequestPanel extends LitElement {
     )
   }
 
-  async handleTerminate(requestId, event) {
-    event.stopPropagation()
-    await terminateRequest(requestId)
+  setFilter(name) {
+    this.filter = name
+    this.collapsed = false
+    this.page = 0
   }
-
-  toggleCollapsed() {
-    this.collapsed = !this.collapsed
-    if (!this.collapsed) this.page = 0
-  }
-
-  prevPage() { this.page = Math.max(0, this.page - 1) }
-  nextPage(totalPages) { this.page = Math.min(totalPages - 1, this.page + 1) }
 
   renderRequestRow(request) {
-    const isRunningOrWaiting = request.status === 'running' || request.status === 'waiting'
-    const statusBadgeClass =
-      request.status === 'success' ? 'b-green'
-      : request.status === 'waiting' ? 'b-yellow'
-      : request.status === 'running' ? 'b-blue'
-      : 'b-red'
-    const metaItems = requestMetaItems(request)
-    const liveWaitMs =
-      request.status === 'waiting'
-        ? Math.max(0, Date.now() - (request.createdAt || Date.now()))
-        : 0
-    const isActive = this.drawerOpen && this.selectedRequestId === request.requestId
-    const cloud = isCloudRequest(request)
-    const inlineError = requestInlineError(request)
+    const { status, requestId, endpointType, latency, queueWaitMs, createdAt, finishedAt } = request
+    const active = status === 'running' || status === 'waiting'
+    const tone = { success: 'green', waiting: 'yellow', running: 'blue' }[status] || 'red'
+    const selected = this.drawerOpen && this.selectedRequestId === requestId
+    const error = requestInlineError(request)
+    const details = requestMetaItems(request)
+    const target = routeTarget(request)
+    const requested = request.requestedModel || 'auto'
 
     return html`
-      <div class="request-row ${isActive ? 'active' : ''}">
-        <button
-          class="request-row-main"
-          type="button"
-          @click=${() => this.handleSelect(request.requestId)}
-        >
-          <!-- Status dot -->
-          <span class="request-status ${statusClass(request.status)}"></span>
-
-          <!-- Main content -->
-          <span class="request-main">
-            <span class="request-topline">
-              <span class="badge">${endpointLabel(request.endpointType)}</span>
-              ${cloud ? html`<span class="badge b-blue" title="Routed to ollama.com cloud">☁ cloud</span>` : ''}
-              <span class="request-route">${request.requestedModel || 'auto'}</span>
-              <span class="mono request-target">→ ${routeTarget(request)}</span>
-            </span>
-            ${inlineError
-              ? html`<span class="request-inline-error" title=${inlineError}>${
-                  inlineError.length > 80 ? inlineError.slice(0, 79) + '…' : inlineError
-                }</span>`
-              : this.showPreviews ? html`<span class="request-preview">${requestPreviewText(request)}</span>` : ''}
-            <span class="request-meta">
-              ${metaItems.map((item, i) => html`
-                ${i > 0 ? html`<span class="request-meta-dot"></span>` : ''}
-                <span class="request-meta-item">${item}</span>
-              `)}
-            </span>
+      <div class="request-row ${selected ? 'active' : ''}">
+        <button class="request-row-main" type="button" aria-haspopup="dialog"
+          @click=${() => this.handleSelect(requestId)}>
+          <span class="endpoint">
+            ${icon(endpoints[endpointType] || 'chat', 16)}
+            ${endpointLabel(endpointType)}
           </span>
-
-          <!-- Side: badge + timing -->
-          <span class="request-side">
-            <span class="request-side-top">
-              <span class="badge ${statusBadgeClass}">${fmt.status(request.status)}</span>
-            </span>
-            <span class="request-side-bottom">
-              ${liveWaitMs > 0
-                ? html`<span class="mono muted">waiting ${fmt.duration(liveWaitMs)}</span>`
-                : ''}
-              ${request.queueWaitMs > 0 && request.status !== 'waiting'
-                ? html`<span class="mono muted">queue ${fmt.duration(request.queueWaitMs)}</span>`
-                : ''}
-              ${request.latency > 0
-                ? html`<span class="mono muted">took ${fmt.duration(request.latency)}</span>`
-                : ''}
-              <span class="mono muted">${fmt.ago(request.finishedAt || request.createdAt)}</span>
-            </span>
+          <span class="request-route">
+            ${target !== '—' && target !== requested
+              ? html`<span class="muted">${requested}</span>${icon('arrow', 15)}`
+              : ''}
+            <span>${target === '—' ? requested : target}</span>
+            ${isCloudRequest(request) ? html`<span class="cloud-note">${icon('cloud', 15)} Cloud</span>` : ''}
           </span>
+          <span class="request-meta ${error ? 'red' : 'muted'}">
+            ${error || html`
+              ${details.map(item => html`<span>${item}</span>`)}
+              ${this.showPreviews ? html`<span class="request-preview">${requestPreviewText(request)}</span>` : ''}
+            `}
+          </span>
+          <span class="badge status-badge b-${tone}">${fmt.status(status)}</span>
+          <span class="timing">
+            ${status === 'waiting'
+              ? html`<span>Waiting ${fmt.duration(Math.max(0, Date.now() - (createdAt || Date.now())))}</span>`
+              : queueWaitMs > 0 ? html`<span>Queue ${fmt.duration(queueWaitMs)}</span>` : ''}
+            ${latency > 0 ? html`<span>${icon('clock', 13)} ${fmt.duration(latency)}</span>` : ''}
+            <span class="muted">${fmt.ago(finishedAt || createdAt)}</span>
+          </span>
+          ${active ? '' : html`<span class="request-open">${icon('right', 17)}</span>`}
         </button>
-
-        ${isRunningOrWaiting
-          ? html`
-              <button
-                class="request-terminate-btn"
-                type="button"
-                title="Terminate request"
-                @click=${(e) => this.handleTerminate(request.requestId, e)}
-              >
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none"
-                  stroke="currentColor" stroke-width="2.5"
-                  stroke-linecap="round" stroke-linejoin="round"
-                  aria-hidden="true">
-                  <line x1="18" y1="6" x2="6" y2="18"/>
-                  <line x1="6" y1="6" x2="18" y2="18"/>
-                </svg>
-              </button>
-            `
-          : ''}
+        ${active ? html`
+          <button class="request-terminate-btn" type="button" title="Terminate request"
+            aria-label="Terminate ${requested} request"
+            @click=${() => terminateRequest(requestId)}>
+            ${icon('close')}
+          </button>` : ''}
       </div>
     `
   }
 
+  renderEmpty() {
+    if (this.filter !== 'All') return html`
+      <div class="empty">
+        <strong>No ${this.filter.toLowerCase()} requests</strong>
+        <button @click=${() => this.setFilter('All')}>Show all requests</button>
+      </div>
+    `
+    return html`
+      <div class="empty requests-empty">
+        <svg viewBox="0 0 220 68" width="220" height="68" fill="none" aria-hidden="true">
+          <defs>
+            <pattern id="grid" width="10" height="10" patternUnits="userSpaceOnUse">
+              <circle cx="5" cy="5" r="1" fill="#8096a7" />
+            </pattern>
+            <linearGradient id="wave">
+              <stop stop-color="currentColor" stop-opacity="0" />
+              <stop offset=".42" stop-color="currentColor" />
+              <stop offset=".58" stop-color="currentColor" />
+              <stop offset="1" stop-color="currentColor" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+          <rect width="220" height="68" fill="url(#grid)" opacity=".25" />
+          <path d="M0 35H70l6-9 10 18 15-35 15 50 12-36 8 19 6-7H220"
+            stroke="url(#wave)" stroke-width="2.5" stroke-linejoin="round" />
+        </svg>
+        <strong>No requests yet</strong>
+        <p>Requests will appear here as the router receives them.</p>
+      </div>
+    `
+  }
+
+  willUpdate(changed) {
+    if (changed.has('requests') || changed.has('pageSize')) {
+      const count = this.requests.filter(filters[this.filter]).length
+      this.page = Math.min(this.page, Math.max(0, Math.ceil(count / this.pageSize) - 1))
+    }
+  }
+
   render() {
-    const totalPages = Math.max(1, Math.ceil(this.requests.length / this.pageSize))
-    if (this.page >= totalPages) this.page = totalPages - 1
+    const requests = this.requests.filter(filters[this.filter])
+    const totalPages = Math.max(1, Math.ceil(requests.length / this.pageSize))
     const start = this.page * this.pageSize
-    const visibleRequests = this.requests.slice(start, start + this.pageSize)
+    const visible = requests.slice(start, start + this.pageSize)
 
     return html`
-      <section class="requests-shell panel">
-        <!--
-          Panel head mirrors node-card header layout:
-            row 1: [title .................. chevron]
-            row 2: [badges                         ]
-        -->
-        <button
-          class="panel-head panel-head--btn"
-          type="button"
-          @click=${this.toggleCollapsed}
-        >
-          <div class="panel-head-inner">
-            <div class="panel-head-top">
-              <span class="panel-title">Recent Requests</span>
-              <span
-                class="panel-collapse-icon"
-                style="transform:rotate(${this.collapsed ? '-90deg' : '0deg'})"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-                  stroke="currentColor" stroke-width="2"
-                  stroke-linecap="round" stroke-linejoin="round"
-                  aria-hidden="true">
-                  <polyline points="6 9 12 15 18 9"/>
-                </svg>
-              </span>
-            </div>
-            <div class="panel-head-badges">
-              ${requestSummaryBadges(this.requests)}
-            </div>
+      <section class="requests-shell panel" aria-labelledby="request-title">
+        <div class="requests-head">
+          <h2 id="request-title">
+            <button type="button" aria-expanded=${!this.collapsed}
+              @click=${() => { this.collapsed = !this.collapsed }}>
+              ${icon('history', 20)} Recent requests ${icon('down', 17)}
+            </button>
+          </h2>
+          <div class="request-filters" role="group" aria-label="Filter requests by status">
+            ${Object.entries(filters).map(([name, matches]) => html`
+              <button type="button" aria-pressed=${name === this.filter}
+                @click=${() => this.setFilter(name)}>
+                ${name} <span>${this.requests.filter(matches).length}</span>
+              </button>`)}
           </div>
-        </button>
-
+        </div>
         ${this.collapsed ? '' : html`
           <div class="request-list">
-            ${visibleRequests.length
-              ? visibleRequests.map((r) => this.renderRequestRow(r))
-              : html`<div class="empty">No requests received yet.</div>`}
+            ${visible.length ? repeat(visible, r => r.requestId, r => this.renderRequestRow(r)) : this.renderEmpty()}
           </div>
           ${totalPages > 1 ? html`
             <div class="request-pager">
-              <button class="pager-btn" type="button"
-                ?disabled=${this.page === 0}
-                @click=${() => this.prevPage()}>&#8249;</button>
-              <span class="pager-label">${this.page + 1} / ${totalPages}</span>
-              <button class="pager-btn" type="button"
-                ?disabled=${this.page === totalPages - 1}
-                @click=${() => this.nextPage(totalPages)}>&#8250;</button>
-            </div>
-          ` : ''}
+              <span>${start + 1}–${start + visible.length} of ${requests.length}</span>
+              <button type="button" aria-label="Previous page"
+                ?disabled=${this.page === 0} @click=${() => this.page--}>${icon('left')}</button>
+              <span aria-live="polite">Page ${this.page + 1} of ${totalPages}</span>
+              <button type="button" aria-label="Next page"
+                ?disabled=${this.page === totalPages - 1} @click=${() => this.page++}>${icon('right')}</button>
+            </div>` : ''}
         `}
       </section>
     `
@@ -250,24 +226,116 @@ globalThis.customElements.define('request-panel', RequestPanel)
  * differs from the requested one. */
 const VIRTUAL_MODEL_ALIASES = new Set(['auto', 'auto-fast', 'auto-think', 'auto-local'])
 
+// Keep vertical panning and zoom native. Take over only after a deliberate
+// horizontal move so ordinary taps still reach buttons inside the dialog.
+function enableSwipeDismiss(dialog) {
+  let start
+  let motion
+
+  function reset() {
+    start = null
+    dialog.style.translate = ''
+  }
+
+  dialog.addEventListener('pointerdown', event => {
+    if (event.pointerType === 'mouse' || motion) return
+    if (!event.isPrimary) return reset()
+    if (event.button !== 0 || event.target.closest('audio')) return
+    if (event.clientX < dialog.getBoundingClientRect().left) return
+
+    const scroller = event.target.closest('.rd-matrix-wrap, .msg-code-block code, .msg-tool-call-args')
+    if (scroller && scroller.scrollWidth > scroller.clientWidth) return
+    start = { id: event.pointerId, x: event.clientX, y: event.clientY }
+  })
+
+  dialog.addEventListener('pointermove', event => {
+    if (start?.id !== event.pointerId) return
+    const dx = event.clientX - start.x
+    const dy = Math.abs(event.clientY - start.y)
+    if (!start.dragging) {
+      if (Math.max(Math.abs(dx), dy) < 10) return
+      if (dx < dy * 1.5 || dx <= 0) return reset()
+      dialog.setPointerCapture(event.pointerId)
+      start.dragging = true
+    }
+    dialog.style.translate = `${Math.max(0, dx)}px`
+  })
+
+  dialog.addEventListener('pointerup', event => {
+    if (start?.id !== event.pointerId) return
+    if (!start.dragging) return reset()
+    const dx = event.clientX - start.x
+    const dy = Math.abs(event.clientY - start.y)
+    const dismiss = dx >= 72 && dx > dy * 1.5
+    const from = dialog.style.translate
+    reset()
+    if (globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      if (dismiss) dialog.close()
+      return
+    }
+
+    motion = dialog.animate(
+      [{ translate: from }, { translate: dismiss ? '100%' : '0px' }],
+      { duration: 160, easing: 'ease-out', fill: 'forwards' },
+    )
+    motion.onfinish = () => {
+      if (dismiss) dialog.close()
+      motion.cancel()
+      motion = null
+    }
+  })
+
+  dialog.addEventListener('pointercancel', reset)
+  dialog.addEventListener('lostpointercapture', event => {
+    if (event.target === dialog) reset()
+  })
+  dialog.addEventListener('close', () => {
+    motion?.cancel()
+    motion = null
+    reset()
+  })
+}
+
 export class UnifiedRequestDrawer extends LitElement {
   static properties = {
     open: { type: Boolean },
     request: { attribute: false },
-    expandedCandidates: { state: true },
+    toggledCandidates: { state: true },
+    conversation: { state: true },
   }
 
   constructor() {
     super()
     this.open = false
     this.request = null
-    this.expandedCandidates = new Set()
+    this.toggledCandidates = new Set()
+    this.conversation = false
   }
 
-  // Re-run microlighter syntax highlighting after lit re-renders the
-  // conversation thread (CSS Custom Highlights don't survive DOM updates).
-  updated() {
-    if (this.open && this.request) {
+  willUpdate(changed) {
+    if (changed.has('open') && this.open) {
+      this.toggledCandidates = new Set()
+      this.conversation = false
+    }
+  }
+
+  updated(changed) {
+    if (changed.has('open')) {
+      const dialog = this.querySelector('dialog')
+      if (this.open) dialog.showModal()
+      else dialog.close()
+    }
+
+    // The full thread may arrive after the user switches views. Only
+    // jump on entry or first delivery, never on a routine live refresh.
+    const firstMessages = this.conversation && changed.has('request') &&
+      !changed.get('request')?.messageList?.length && this.request?.messageList?.length
+    if (this.open && (changed.has('open') || changed.has('conversation') || firstMessages)) {
+      const body = this.querySelector('.drawer-body')
+      body.scrollTop = this.conversation ? body.scrollHeight : 0
+    }
+
+    if (this.open && this.request && this.conversation) {
       this.dispatchEvent(
         new Event('syntax-highlight', { bubbles: true, composed: true }),
       )
@@ -276,6 +344,20 @@ export class UnifiedRequestDrawer extends LitElement {
 
   createRenderRoot() {
     return this
+  }
+
+  firstUpdated() {
+    const dialog = this.querySelector('dialog')
+    enableSwipeDismiss(dialog)
+    if ('closedBy' in dialog) return
+    // Keep backdrop dismissal in browsers without closedby. A drag that
+    // starts in the drawer (e.g. selecting text) should leave it open.
+    const outside = event => event.clientX < dialog.getBoundingClientRect().left
+    let pressedOutside = false
+    dialog.addEventListener('pointerdown', event => { pressedOutside = outside(event) })
+    dialog.addEventListener('pointerup', event => {
+      if (pressedOutside && outside(event)) dialog.close()
+    })
   }
 
   emitClose() {
@@ -297,19 +379,10 @@ export class UnifiedRequestDrawer extends LitElement {
   }
 
   toggleCandidate(key) {
-    const next = new Set(this.expandedCandidates)
+    const next = new Set(this.toggledCandidates)
     if (next.has(key)) next.delete(key)
     else next.add(key)
-    this.expandedCandidates = next
-  }
-
-  selectedModelLabel() {
-    if (!this.request) return '—'
-    return (
-      this.request.selectedModel ||
-      this.request.candidates?.[0]?.modelName ||
-      routeTarget(this.request)
-    )
+    this.toggledCandidates = next
   }
 
   buildRoutingPath(candidates, attempts) {
@@ -329,21 +402,6 @@ export class UnifiedRequestDrawer extends LitElement {
       .filter((_, i) => !usedAttempts.has(i))
       .map((attempt) => ({ candidate: null, attempt }))
     return [...rows, ...orphans]
-  }
-
-  selectedCandidate() {
-    if (!this.request) return null
-    const candidates = this.request.candidates || []
-    const selectedModel = this.request.selectedModel
-    const selectedNode = this.request.selectedNode
-    if (!selectedModel) return candidates[0] ?? null
-    return (
-      candidates.find(
-        (c) =>
-          c.modelName === selectedModel &&
-          (!selectedNode || c.nodeHost === selectedNode),
-      ) ?? candidates[0] ?? null
-    )
   }
 
   // ─── Candidate card ──────────────────────────────────────────────
@@ -367,8 +425,8 @@ export class UnifiedRequestDrawer extends LitElement {
 
     const key = this.candidateKey(modelName, nodeHost)
 
-    const isOpen = this.expandedCandidates.has(key) ||
-      (isWinner && !this.expandedCandidates.has(`__collapsed_${key}`))
+    const expandable = Boolean(candidate?.rationale?.factors?.length)
+    const isOpen = expandable && isWinner !== this.toggledCandidates.has(key)
 
     let badgeClass = 'b-muted'
     let badgeLabel = 'Skipped'
@@ -384,11 +442,6 @@ export class UnifiedRequestDrawer extends LitElement {
       else                             { badgeClass = 'b-red';    badgeLabel = fmt.status(status) }
     }
 
-    const scoreDetail = candidate?.rationale
-      ? renderRoutingRationale(candidate, this.request?.candidates?.[0])
-      : score !== null
-        ? html`<div class="cand-score-only">${score.toFixed(1)}</div>`
-        : ''
     const gap = candidate?.rationale?.ranking
     const trailing = gap && gap.rank > 1 && gap.gap < 0
       ? html`<span class="rd-neg cand-gap" title="Deficit to the top-ranked candidate">−${Math.abs(gap.gap).toFixed(1)}</span>`
@@ -396,32 +449,27 @@ export class UnifiedRequestDrawer extends LitElement {
 
     return html`
       <div class="cand-card ${isWinner ? 'winner' : ''} ${isOpen ? 'open' : ''}">
-        <div class="cand-header"
-          @click=${() => {
-            if (isWinner && !this.expandedCandidates.has(key)) {
-              this.expandedCandidates = new Set([...this.expandedCandidates, `__collapsed_${key}`])
-            }
-            this.toggleCandidate(key)
-          }}
-        >
-          <div class="cand-line1">
+        <button type="button" class="cand-header" ?disabled=${!expandable}
+          aria-expanded=${isOpen}
+          @click=${() => this.toggleCandidate(key)}>
+          <span class="cand-line1">
             <span class="cand-model mono">${modelName}</span>
             <span class="badge ${badgeClass}">${badgeLabel}</span>
-          </div>
-          <div class="cand-line2">
+          </span>
+          <span class="cand-line2">
             <span class="cand-ip">${nodeHost}</span>
-            <div class="cand-meta">
+            <span class="cand-meta">
               ${score !== null
                 ? html`<span class="cand-score-label">score</span>
                        <span class="cand-score-val ${isWinner ? 'winner' : ''}">${score.toFixed(1)}</span>`
                 : ''}
               ${trailing}
-              <span class="cand-expand">▸</span>
-            </div>
-          </div>
-        </div>
+              ${expandable ? html`<span class="cand-expand">${icon('right', 16)}</span>` : ''}
+            </span>
+          </span>
+        </button>
         <div class="cand-detail">
-          ${scoreDetail}
+          ${isOpen ? renderRoutingRationale(candidate, this.request?.candidates?.[0]) : ''}
         </div>
       </div>
     `
@@ -453,7 +501,6 @@ export class UnifiedRequestDrawer extends LitElement {
     const queue = Math.max(0, r.queueWaitMs || 0)
     const load = Math.max(0, r.modelLoadMs || 0)
     const exec = Math.max(0, r.executionTimeMs || total - queue - load)
-    let used = 0
     const add = (label, value, color) => {
       if (value <= 0 || total <= 0) return
       const pct = Math.max(2, (value / total) * 100) // minimum width
@@ -507,7 +554,7 @@ export class UnifiedRequestDrawer extends LitElement {
     return html`
       <div class="detail-section">
         <div class="section-title-row">
-          <h3>Routing Decision</h3>
+          <h2>Routing Decision</h2>
           ${rows.length > 1
             ? html`<span class="section-count">${rows.length} candidates</span>`
             : ''}
@@ -540,7 +587,7 @@ export class UnifiedRequestDrawer extends LitElement {
     const r = this.request
     return html`
       <div class="detail-section">
-        <h3>Execution</h3>
+        <h2>Execution</h2>
         <div class="metadata-compact">
           <div class="metadata-row">
             <div class="metadata-col">
@@ -571,6 +618,7 @@ export class UnifiedRequestDrawer extends LitElement {
             <div class="metadata-col">
               <div class="metadata-label">Input</div>
               <div class="metadata-value">${r.inputSummary || '—'}</div>
+              ${r.promptChars > 0 ? html`<span class="muted">${r.promptChars} chars</span>` : ''}
             </div>
             <div class="metadata-col">
               <div class="metadata-label">Stream</div>
@@ -604,7 +652,7 @@ export class UnifiedRequestDrawer extends LitElement {
 
     return html`
       <div class="detail-section">
-        <h3>Insights</h3>
+        <h2>Insights</h2>
         <div class="detail-list">
           ${hasAbortReason
             ? html`<div class="detail-row">
@@ -642,22 +690,19 @@ export class UnifiedRequestDrawer extends LitElement {
       return html`<div class="empty">Select a request from the list.</div>`
     }
 
+    if (this.conversation) {
+      return html`<div class="conversation-scroll">${renderConversationThread(this.request)}</div>`
+    }
+
     return html`
       ${this.renderRoutingSection()}
       ${this.renderExecutionSection()}
       ${this.renderActionableInsights()}
 
-      <div class="detail-section">
-        <h3>Conversation</h3>
-        <div class="conversation-scroll">
-          ${renderConversationThread(this.request)}
-        </div>
-      </div>
-
       ${this.request.error
         ? html`
             <div class="detail-section error-section">
-              <h3>Error</h3>
+              <h2>Error</h2>
               <div class="preview-box error-box">${this.request.error}</div>
             </div>
           `
@@ -669,15 +714,11 @@ export class UnifiedRequestDrawer extends LitElement {
     const isActive = this.request &&
       (this.request.status === 'running' || this.request.status === 'waiting')
     return html`
-      <div
-        class="drawer-shell ${this.open ? 'open' : ''}"
-        aria-hidden=${this.open ? 'false' : 'true'}
-      >
-        <div class="drawer-backdrop" @click=${() => this.emitClose()}></div>
-        <aside class="drawer">
+      <dialog class="drawer" aria-labelledby="drawer-title" closedby="any"
+        @close=${this.emitClose}>
           <div class="drawer-head">
             <div>
-              <div class="drawer-title">Request Details</div>
+              <h1 id="drawer-title" class="drawer-title">Request details</h1>
               <div class="drawer-subtitle">
                 ${this.request
                   ? `${endpointLabel(this.request.endpointType)} · ${this.request.requestId}`
@@ -696,13 +737,22 @@ export class UnifiedRequestDrawer extends LitElement {
               <button
                 class="drawer-close"
                 type="button"
-                @click=${() => this.emitClose()}
-              >✕</button>
+                autofocus
+                aria-label="Close request details"
+                @click=${e => e.currentTarget.closest('dialog').close()}
+              >${icon('close', 20)}</button>
             </div>
           </div>
-          <div class="drawer-body">${this.renderRequestDetails()}</div>
-        </aside>
-      </div>
+          <div class="drawer-switch" role="group" aria-label="Request view">
+            <button aria-pressed=${!this.conversation} @click=${() => { this.conversation = false }}>
+              ${icon('activity', 16)} Details
+            </button>
+            <button aria-pressed=${this.conversation} @click=${() => { this.conversation = true }}>
+              ${icon('chat', 16)} Conversation
+            </button>
+          </div>
+          <div class="drawer-body">${this.open ? this.renderRequestDetails() : ''}</div>
+      </dialog>
     `
   }
 }

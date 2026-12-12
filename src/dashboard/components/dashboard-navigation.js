@@ -79,7 +79,7 @@ class DashboardNavigation extends LitElement {
       <a class="nav-tab ${settingsOpen ? 'active' : ''}" href="#settings"
         aria-current=${settingsOpen ? 'page' : nothing}>Settings</a>
     </nav>`
-    if (!this.mobile) return html`${primary}${this.scanControls}`
+    if (!this.mobile) return html`${primary}${settingsOpen ? this.scanControls : nothing}`
 
     return html`
       <button type="button" class="menu-trigger menu-icon-button" aria-label="Open menu"
