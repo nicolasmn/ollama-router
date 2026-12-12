@@ -85,6 +85,8 @@ try {
     managers.discovery.stopPeriodicProbe()
     managers.discovery.persistMetrics()
     managers.ws.stop()
+    let hooksSaved = false
+    void managers.hooks.stop().then(() => { hooksSaved = true })
     // Stop accepting new connections immediately; existing inference
     // requests keep running until they complete (or the drain dead-
     // line is hit).
@@ -94,7 +96,7 @@ try {
     let lastProgressLog = 0
     const drainPoll = setInterval(() => {
       const active = activeWorkCount()
-      if (active === 0) {
+      if (active === 0 && hooksSaved) {
         clearInterval(drainPoll)
         managers.discovery.persistMetrics()
         logger.info('Drained — all requests finished, exiting')

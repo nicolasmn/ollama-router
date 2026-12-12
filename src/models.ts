@@ -123,6 +123,7 @@ export interface NodeMemoryLearning {
 }
 
 export class ModelInfo {
+  digest?: string
   recentLatency = 0
   recentTps = 0
   /** Time to first token and load duration in ms; zero until measured. */

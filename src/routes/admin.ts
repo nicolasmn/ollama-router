@@ -1,6 +1,8 @@
 // admin.ts - Internal admin + inventory routes
 import express, { type Router } from 'express'
 import { request as undiciRequest } from 'undici'
+import { hookRoutes } from './hooks.js'
+import type { HookService } from '../hooks/service.js'
 import type { AdminAuth } from '../admin-auth.js'
 import { requireAdmin, securityRoutes } from './auth.js'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -22,6 +24,7 @@ export interface DashboardSettingsDeps {
 }
 
 export interface AdminRouterDeps {
+  hooks?: HookService
   settings?: DashboardSettingsDeps
   discoveryManager: DiscoveryManager
   loadManager: LoadManager
@@ -80,11 +83,13 @@ export function createAdminRouter({
   loadManager,
   requestHistoryManager,
   auth,
+  hooks,
   settings,
 }: AdminRouterDeps): Router {
   const r = express.Router()
   r.use(requireAdmin(auth))
   r.use('/security', securityRoutes(auth))
+  if (hooks) r.use('/hooks', hookRoutes(hooks))
 
   if (settings) {
     const { store, installation } = settings
@@ -287,6 +292,7 @@ export function createAdminRouter({
     const changed = disabled
       ? disabledModelsStore.disable(host, name)
       : disabledModelsStore.enable(host, name)
+    if (changed) discoveryManager.notifyInventory()
     logger.info(
       { host, name, disabled, changed },
       'Model disable state updated',

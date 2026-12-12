@@ -57,6 +57,7 @@ Type=simple
 User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${INSTALL_DIR}
+Environment=HOOKS_DIR=${DATA_DIR}/hooks
 EnvironmentFile=${ENV_FILE}
 ExecStart=/usr/bin/env node ${INSTALL_DIR}/dist/index.js
 Restart=always
@@ -162,7 +163,7 @@ function deployFiles() {
 
   // 2. Prepare install directories
   mkdirSync(`${INSTALL_DIR}/dist/src`, { recursive: true })
-  mkdirSync(DATA_DIR, { recursive: true })
+  mkdirSync(`${DATA_DIR}/hooks`, { recursive: true })
 
   // 3. Sync the complete build, including dashboard assets
   run('rsync', [

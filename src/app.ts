@@ -8,6 +8,8 @@ import { DiscoveryManager, DEFAULT_SCAN_INTERVAL_ACTIVE } from './discovery-mana
 import { disabledModelsStore, LoadManager } from './routing-state.js'
 import { RequestHistoryManager } from './request-history.js'
 import { RequestRouter } from './request-router.js'
+import type { Policy } from './hooks/actions.js'
+import { HookService } from './hooks/service.js'
 import { AdminAuth, allowedOrigin } from './admin-auth.js'
 import { authentication, requireAdmin } from './routes/auth.js'
 import { readFileSync } from 'node:fs'
@@ -40,6 +42,7 @@ export interface AppConfig {
   metricsFile?: string | null
   settingsFile?: string
   authFile?: string
+  hookPolicy?: Policy
 }
 
 export interface AppManagers {
@@ -48,6 +51,7 @@ export interface AppManagers {
   requests: RequestHistoryManager
   router: RequestRouter
   ws: WsManager
+  hooks: HookService
 }
 
 export interface AppResult {
@@ -118,14 +122,20 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
     logger.info('Cloud usage polling started')
   }
 
+  const dataDir = dirname(config.metricsFile || METRICS_FILE)
+  const hooks = new HookService(join(dataDir, 'hooks.json'), config.hookPolicy ?? {
+    directory: process.env.HOOKS_DIR || './hooks',
+    origins: (process.env.HOOKS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean),
+  })
+  let initialized = false
   discoveryManager.setInventoryUpdateHandler((inventory) => {
     const activeNodeHosts = new Set(inventory.keys())
     loadManager.cleanupOrphanedNodes(activeNodeHosts)
+    if (initialized) hooks.observe(inventory)
   })
 
   const requestRouter = new RequestRouter(discoveryManager, loadManager)
   const requestHistoryManager = new RequestHistoryManager()
-  const dataDir = dirname(config.metricsFile || METRICS_FILE)
   const auth = new AdminAuth(config.authFile ?? join(dataDir, 'admin-auth.json'))
   if (!auth.configured) logger.warn('Dashboard locked. Set the administrator password with npm run admin:password.')
   const settings = new RouterSettingsStore({
@@ -156,6 +166,8 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
           'No reachable nodes found after discovery — will retry on next probe interval',
         )
       }
+      initialized = true
+      hooks.observe(discoveryManager.getNodes())
       discoveryManager.startPeriodicProbe()
     })
     .catch((err: Error) =>
@@ -206,6 +218,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
       },
     },
     auth,
+    hooks,
   )
 
   const server = http.createServer(app)
@@ -225,6 +238,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
       requests: requestHistoryManager,
       router: requestRouter,
       ws: wsManager,
+      hooks,
     },
   }
 }
@@ -244,6 +258,7 @@ export function createRoutes(
   requestHistoryManager: RequestHistoryManager,
   settings?: DashboardSettingsDeps,
   auth = new AdminAuth(join(dirname(METRICS_FILE), 'admin-auth.json')),
+  hooks?: HookService,
 ): void {
   if (settings) app.locals.routerSettings = settings.store
 
@@ -273,6 +288,7 @@ export function createRoutes(
       loadManager,
       requestHistoryManager,
       auth,
+      hooks,
       settings,
     }),
   )

@@ -18,7 +18,7 @@ describe('dashboard settings', () => {
   async function start() {
     application = await createApp({
       ollamaNodes: [], autoDiscover: false, port: 0, discoveryInterval: 15000,
-      networkScanInterval: 60000, maxConcurrentPerNode: 3, settingsFile, authFile: admin.file,
+      networkScanInterval: 60000, maxConcurrentPerNode: 3, settingsFile, authFile: admin.file, metricsFile: join(directory, 'metrics.json'),
     })
     application.server.listen(0, '127.0.0.1')
     await once(application.server, 'listening')

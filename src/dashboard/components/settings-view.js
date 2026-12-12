@@ -1,3 +1,4 @@
+import './hooks-view.js'
 import './security-view.js'
 import { LitElement, html, nothing } from 'lit'
 import { live } from 'lit/directives/live.js'
@@ -34,6 +35,11 @@ const sections = {
       { key: 'showRequestPreviews', label: 'Request previews', help: 'Show the preview line below each request in the list.', toggle: true },
       { key: 'showOfflineNodes', label: 'Offline nodes', help: 'Include unreachable nodes in the dashboard inventory.', toggle: true },
     ],
+  },
+  hooks: {
+    title: 'Hooks',
+    description: 'Run a local script or call a webhook when the model inventory changes.',
+    icon: 'M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm12 12a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 9v4a5 5 0 0 0 5 5h4',
   },
   security: {
     title: 'Security',
@@ -210,6 +216,7 @@ export class SettingsView extends LitElement {
   }
 
   renderPanel(section) {
+    if (this.active === 'hooks') return html`<hooks-view></hooks-view>`
     if (this.active === 'security') return html`<security-view></security-view>`
     if (this.active !== 'display' && (this.loading || this.loadError || !this.snapshot)) {
       return html`<div class="settings-placeholder" role="status">${this.loadError || 'Loading settings…'}

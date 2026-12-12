@@ -1,0 +1,285 @@
+import { afterEach, beforeEach, describe, expect, it } from '@jest/globals'
+import { createHmac } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import type { Server } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { text } from 'node:stream/consumers'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createApp } from '../src/app.js'
+import { HookBus } from '../src/hooks/bus.js'
+import { parseHook, scripts, type Policy } from '../src/hooks/actions.js'
+import { changes, matches, snapshot, type Payload } from '../src/hooks/events.js'
+import { HookService } from '../src/hooks/service.js'
+import { ModelInfo, ModelProfile } from '../src/models.js'
+import { disabledModelsStore } from '../src/routing-state.js'
+import { adminFixture, close, listen, makeDiscovery, postJson, serverUrl, startServer } from './fixtures.js'
+
+async function waitFor(condition: () => boolean) {
+  const end = Date.now() + 10000
+  while (!condition()) {
+    if (Date.now() > end) throw new Error('Timed out waiting for hook')
+    await delay(20)
+  }
+}
+
+const node = 'http://node:11434'
+const cloud = 'https://cloud.example'
+const model = () => new ModelInfo('demo', 'demo', 10, new ModelProfile())
+const script = { name: 'Catalog', events: ['model.added', 'model.removed'], action: { type: 'script', script: 'sync' } }
+
+describe('inventory events', () => {
+  it('isolates asynchronous typed subscribers and supports unsubscribe', async () => {
+    const bus = new HookBus<string, { count: number }>()
+    const observed: number[] = []
+    const unsubscribe = bus.subscribe(batch => { batch.context.count = 42 })
+    bus.subscribe(({ context }) => { observed.push(context.count) })
+    bus.publish({ events: ['changed'], context: { count: 1 }, startup: false })
+    expect(observed).toEqual([])
+    await delay(0)
+    expect(observed).toEqual([1])
+    expect(unsubscribe()).toBe(true)
+  })
+
+
+  it('distinguishes per-node copies, digest updates, enablement and cluster membership', () => {
+    const discovery = makeDiscovery({ [node]: { demo: {}, auto: {} }, [cloud]: {} }, [cloud])
+    const nodes = discovery.getNodes()
+    const local = nodes.get(node)!
+    const remote = nodes.get(cloud)!
+    local.models.get('demo')!.digest = 'abc'
+    const initial = snapshot(nodes)
+    expect(initial.models).toEqual(['demo'])
+    local.reachable = false
+    expect(changes(initial, snapshot(nodes))).toEqual([])
+    remote.models.set('demo', model())
+    const both = snapshot(nodes)
+    expect(changes(initial, both)).toEqual([expect.objectContaining({ type: 'model.added', node: cloud, cloud: true })])
+    local.models.get('demo')!.digest = 'def'
+    disabledModelsStore.disable(node, 'demo')
+    const disabled = snapshot(nodes)
+    disabledModelsStore.reset()
+    expect(changes(both, disabled).map(e => e.type)).toEqual(['model.updated', 'model.disabled'])
+    expect(changes(disabled, snapshot(nodes))[0].type).toBe('model.enabled')
+    nodes.delete(node)
+    const onlyCloud = snapshot(nodes)
+    expect(changes(both, onlyCloud).map(e => e.type)).toEqual(['model.removed'])
+    nodes.clear()
+    expect(changes(onlyCloud, snapshot(nodes)).map(e => e.type)).toEqual(['model.removed', 'model.unavailable'])
+    expect(changes(snapshot(nodes), both).filter(e => e.type === 'model.available')).toHaveLength(1)
+  })
+
+  it('combines source, node, event and literal wildcard patterns', () => {
+    const filter = { models: ['other', 'llama*.v*:8b'], nodes: [node], source: 'local' as const, events: ['model.added' as const] }
+    const event = { type: 'model.added' as const, node, cloud: false, model: 'llama3.v2:8b' }
+    expect(matches(filter, event)).toBe(true)
+    expect(matches(filter, { ...event, model: 'llama3-v2:8b' })).toBe(false)
+    expect(matches(filter, { ...event, cloud: true })).toBe(false)
+    expect(matches(filter, { ...event, node: cloud })).toBe(false)
+    expect(matches(filter, { ...event, type: 'model.removed' })).toBe(false)
+  })
+})
+
+describe('hook delivery', () => {
+  let directory: string
+  let file: string
+  let service: HookService
+  let policy: Policy
+  let server: Server | undefined
+  const runs = () => service.list().hooks[0].runs
+  const install = (body: string) => writeFileSync(join(directory, 'sync'), '#!/bin/sh\n' + body + '\n', { mode: 0o700 })
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), 'router-hooks-'))
+    file = join(directory, 'hooks.json')
+    policy = { directory, origins: [] }
+    service = new HookService(file, policy)
+  })
+  afterEach(async () => {
+    await service.stop()
+    if (server) await close(server)
+    server = undefined
+    rmSync(directory, { recursive: true, force: true })
+  })
+
+  it('only accepts listed executables and exact allowed webhook origins', () => {
+    install('exit 0')
+    symlinkSync(join(directory, 'sync'), join(directory, 'alias'))
+    expect(scripts(directory)).toEqual(['sync'])
+    for (const name of ['alias', '../sync', '/bin/sh', 'sync --version']) {
+      expect(() => parseHook({ ...script, action: { type: 'script', script: name } }, 'id', policy)).toThrow()
+    }
+    policy.origins.push('https://receiver.example')
+    for (const url of ['https://receiver.example.invalid', 'http://receiver.example', 'https://user@receiver.example']) {
+      expect(() => parseHook({ ...script, action: { type: 'webhook', url } }, 'id', policy)).toThrow()
+    }
+    expect(() => parseHook({ ...script, action: { type: 'webhook', url: policy.origins[0], headers: { Host: 'invalid' } } }, 'id', policy)).toThrow()
+  })
+
+  it('establishes a silent baseline and sends matching changes with the full inventory on stdin', async () => {
+    const output = join(directory, 'capture')
+    install('cat >> "' + output + '"')
+    const discovery = makeDiscovery({ [node]: { keep: {}, old: {} } })
+    const nodes = discovery.getNodes()
+    const id = await service.save({ ...script, models: ['de*', 'old'] })
+    service.observe(nodes)
+    service.observe(nodes)
+    const local = nodes.get(node)!
+    local.models.delete('old')
+    local.models.set('demo', model())
+    local.models.set('other', model())
+    service.observe(nodes)
+    await waitFor(() => runs()[0]?.status === 'success')
+    const payload: Payload = JSON.parse(readFileSync(output, 'utf8'))
+    expect(payload.trigger).toBe('change')
+    expect(payload.events.map(event => event.type)).toEqual(['model.added', 'model.removed'])
+    expect(payload.inventory.models).toEqual(['demo', 'keep', 'other'])
+    expect(runs()).toHaveLength(1)
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    await service.run(id, 'test')
+    await service.run(id, 'manual')
+    await waitFor(() => runs().filter(run => run.status === 'success').length === 3)
+    expect(runs().map(run => run.trigger)).toEqual(['manual', 'test', 'change'])
+  })
+
+  it('signs the exact POST body, redacts credentials, refuses redirects and retries the same delivery after restart', async () => {
+    const received: string[] = []
+    const signatures: string[] = []
+    let authorized = false
+    server = await listen(async (req, res) => {
+      received.push(await text(req))
+      signatures.push(String(req.headers['x-hook-signature']))
+      authorized = req.headers.authorization === 'Bearer secret-token' && req.headers['x-private'] === 'sensitive'
+      if (received.length === 1) res.writeHead(307, { location: '/redirected' })
+      res.end('no response body in history')
+    })
+    const origin = serverUrl(server)
+    policy.origins.push(origin)
+    const action = { type: 'webhook', url: origin + '/private-path', bearer: 'secret-token',
+      headers: { 'X-Private': 'sensitive' }, signingKey: 'secret-key' }
+    const id = await service.save({ ...script, startup: true, action })
+    const safe = JSON.stringify(service.list())
+    for (const secret of ['secret-token', 'sensitive', 'secret-key', 'private-path']) expect(safe).not.toContain(secret)
+    await service.save({ ...script, startup: true, action: { type: 'webhook' } }, id)
+    service.observe(new Map())
+    await waitFor(() => runs()[0]?.status === 'retrying')
+    expect(runs()[0].error).toBe('Webhook returned HTTP 307.')
+    expect(received).toHaveLength(1)
+    await service.stop()
+    const persisted = JSON.parse(readFileSync(file, 'utf8'))
+    persisted[0].jobs[0].next = 0
+    writeFileSync(file, JSON.stringify(persisted))
+    service = new HookService(file, policy)
+    service.observe(new Map())
+    await waitFor(() => runs().filter(run => run.status === 'success').length === 2)
+    expect(received[1]).toEqual(received[0])
+    expect(authorized).toBe(true)
+    expect(signatures[1]).toEqual('sha256=' + createHmac('sha256', 'secret-key').update(received[1]).digest('hex'))
+    expect(runs()[1].attempts).toBe(2)
+  })
+
+  it('serializes runs, batches changes while busy and cancels pending work on edit', async () => {
+    install('sleep 20')
+    const id = await service.save({ ...script, startup: true })
+    const nodes = makeDiscovery({ [node]: {} }).getNodes()
+    service.observe(nodes)
+    await waitFor(() => runs()[0]?.status === 'running')
+    for (const name of ['a','b','c']) {
+      nodes.get(node)!.models.set(name, model())
+      service.observe(nodes)
+    }
+    await waitFor(() => runs()[1]?.events.length === 3)
+    expect(runs().map(run => run.status)).toEqual(['running', 'pending'])
+    await service.save({ ...script, enabled: false }, id)
+    expect(runs().map(run => run.status)).toEqual(['cancelled', 'cancelled'])
+    await expect(service.run(id, 'manual')).rejects.toThrow()
+    await service.remove(id)
+    expect(service.list().hooks).toHaveLength(0)
+  })
+
+  it('records timeouts, redacts script output and permits manual retry', async () => {
+    install('echo private >&2; sleep 20')
+    const id = await service.save({ ...script, timeout: 1, retries: 0 })
+    service.observe(new Map())
+    const delivery = await service.run(id, 'manual')
+    await waitFor(() => runs()[0]?.status === 'failed')
+    expect(runs()[0].error).toBe('Execution timed out.')
+    install('exit 0')
+    expect(await service.run(id, 'retry', delivery)).toBe(delivery)
+    await waitFor(() => runs()[0]?.status === 'success')
+  })
+})
+
+it('detects changes from public Ollama writes and ignores malformed or failed probes', async () => {
+  const admin = adminFixture()
+  const directory = mkdtempSync(join(tmpdir(), 'hook-app-'))
+  const output = join(directory, 'received')
+  writeFileSync(join(directory, 'sync'), '#!/bin/sh\ncat > "' + output + '"\n', { mode: 0o700 })
+  let inventory: unknown = { models: [] }
+  const upstream = await listen(async (req, res) => {
+    await text(req)
+    res.setHeader('content-type', 'application/json')
+    if (req.url === '/api/copy') inventory = { models: [{ name: 'demo', digest: 'first' }] }
+    if (inventory === null) res.statusCode = 503
+    res.end(JSON.stringify(req.url === '/api/tags' ? inventory : { capabilities: ['tools'] }))
+  })
+  const app = await createApp({
+    ollamaNodes: [serverUrl(upstream)], port: 0, autoDiscover: false, discoveryInterval: 60000,
+    networkScanInterval: 60000, maxConcurrentPerNode: 3, metricsFile: join(directory, 'metrics.json'), authFile: admin.file,
+    hookPolicy: { directory, origins: [] },
+  })
+  const { hooks, discovery, ws } = app.managers
+  try {
+    // Keep idle connections across multiple probes and process launches on slow CI hosts.
+    app.server.keepAliveTimeout = upstream.keepAliveTimeout = 30000
+    const base = await startServer(app.server)
+    await waitFor(() => hooks.list().ready)
+    const headers = { cookie: 'router_session=test-secret' }
+    const denied = await fetch(base + '/admin/hooks')
+    expect(denied.status).toBe(403)
+    expect(await denied.json()).toEqual({ error: 'Forbidden' })
+    const listing = await fetch(base + '/admin/hooks', { headers })
+    expect(await listing.json()).toMatchObject({ hooks: [], scripts: ['sync'] })
+    const invalid = await postJson(base, '/admin/hooks', {}, headers)
+    expect(invalid.status).toBe(400)
+    expect(await invalid.json()).toHaveProperty('error')
+    const created = await postJson(base, '/admin/hooks', { ...script, events: [...script.events, 'model.updated'] }, headers)
+    expect(created.status).toBe(201)
+    const { id } = await created.json()
+    const runs = () => hooks.list().hooks[0].runs
+    const copied = await postJson(base, '/api/copy', { source: 'src', destination: 'demo' })
+    expect(copied.status).toBe(200)
+    expect(await copied.json()).toEqual({ capabilities: ['tools'] })
+    const local = discovery.getNodes().get(serverUrl(upstream))!
+    await waitFor(() => runs()[0]?.status === 'success')
+    const payload = JSON.parse(readFileSync(output, 'utf8'))
+    expect(payload.events[0]).toMatchObject({ type: 'model.added', model: 'demo' })
+    expect(payload.inventory.nodes[0].models[0].capabilities).toContain('tools')
+    expect(local.models.get('demo')?.digest).toBe('first')
+    expect(local.models.get('demo')?.profile.supportsTools).toBe(true)
+    for (const malformed of [null, {}, { models: [null] }]) {
+      inventory = malformed
+      await discovery.performProbe()
+      expect(local.models.has('demo')).toBe(true)
+    }
+    expect(runs()).toHaveLength(1)
+    inventory = { models: [{ name: 'demo', digest: 'replacement' }] }
+    await discovery.performProbe()
+    await waitFor(() => runs().length === 2 && runs()[0].status === 'success')
+    expect(runs()[0].events[0]).toMatchObject({ type: 'model.updated', previousDigest: 'first', digest: 'replacement' })
+    inventory = { models: [] }
+    await discovery.performProbe()
+    expect(local.models.size).toBe(0)
+    await waitFor(() => runs().length === 3 && runs()[0].status === 'success')
+    expect(runs()[0].events[0].type).toBe('model.removed')
+    expect((await fetch(base + '/admin/hooks/' + id, { method: 'DELETE', headers })).status).toBe(204)
+    expect(hooks.list().hooks).toHaveLength(0)
+  } finally {
+    ws.stop()
+    discovery.stopPeriodicProbe()
+    await hooks.stop()
+    await close(app.server)
+    await close(upstream)
+    admin.dispose()
+    rmSync(directory, { recursive: true })
+  }
+})

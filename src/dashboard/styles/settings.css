@@ -159,3 +159,33 @@ main[hidden] { display: none; }
 }
 .security-fields .settings-button { min-height: 2.7rem; }
 security-view .setting-row { flex-wrap: wrap; gap: 0.75rem; }
+
+.hook-form, .hook-card {
+  display: grid;
+  gap: 1rem;
+  padding: clamp(1rem, 3vw, 1.65rem);
+  border-top: 1px solid var(--border);
+  font-size: 0.875rem;
+}
+.hook-form label { display: grid; gap: 0.4rem; min-width: 0; }
+.hook-form label.hook-check { display: flex; align-items: center; gap: 0.55rem; min-height: 2rem; }
+.hook-check input { flex: none; width: 1.05rem; height: 1.05rem; accent-color: var(--blue); }
+.hook-form input:not([type=checkbox]), .hook-form select {
+  display: block;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid #53617b;
+  border-radius: 0.45rem;
+  width: 100%;
+  padding: 0.6rem;
+  font-size: 1rem;
+}
+.hook-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); margin-top: 0.35rem; }
+.hook-line { display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: center; }
+.hook-line label { flex: 1 1 9rem; }
+.hook-line h4 { flex: 1; font-size: 1rem; }
+.hook-card p, .hook-form p, hooks-view .setting-row p { font-size: 0.8125rem; color: #a9b5ce; }
+.hook-card .red { color: var(--red); }
+.hook-form .hook-line { align-items: end; }
+hooks-view summary { cursor: pointer; color: #a4ceff; }
+.hook-run { border-top: 1px solid var(--border); padding-top: 0.8rem; margin-top: 0.8rem; }

@@ -396,6 +396,7 @@ async function proxyModelRequest(
     const contentType = upstream.headers['content-type']
     if (contentType) res.setHeader('content-type', contentType)
     await pipeline(upstream.body, res)
+    if (upstream.statusCode >= 200 && upstream.statusCode < 300) discoveryManager.refreshAfterMutation()
   } catch (err) {
     logger.error({ err }, `${req.method} ${endpoint} upstream error`)
     if (!res.headersSent) res.status(503).json({ error: 'Upstream error' })
