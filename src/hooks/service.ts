@@ -6,7 +6,7 @@ import { createLogger } from '../logger.js'
 import type { NodeInfo } from '../models.js'
 import { execute, HookError, parseHook, publicHook, scripts, type Hook, type Policy } from './actions.js'
 import { HookBus, type Batch } from './bus.js'
-import { changes, eventTypes, matches, snapshot, type Inventory, type ModelEvent, type Payload } from './events.js'
+import { changes, eventTypes, matchingEvent, snapshot, type Inventory, type ObservedEvent, type Payload } from './events.js'
 
 const logger = createLogger('hooks')
 const retryMs = [5000, 15000, 60000]
@@ -61,12 +61,13 @@ function enqueue(entry: Entry, trigger: Payload['trigger'], inventory: Inventory
 
 /** Serialized, atomic state transitions. Only delivery runs concurrently, once per hook. */
 export class HookService {
-  readonly events = new HookBus<ModelEvent, Inventory>()
+  readonly events = new HookBus<ObservedEvent, Inventory>()
   private state: State = []
   private inventory?: Inventory
   private writes = Promise.resolve()
   private active = new Map<string, AbortController>()
   private timer?: NodeJS.Timeout
+  private unflushed = false
   private stopped = false
   private unavailable = false
 
@@ -99,12 +100,21 @@ export class HookService {
     }
   }
 
-  private change<T>(update: (draft: State) => T) {
+  private change<T>(update: (draft: State) => T, onFailure: 'rollback' | 'retain' = 'rollback') {
     const result = this.writes.then(async () => {
       if (this.unavailable) throw new HookError('Hook storage unavailable. Check the server logs.')
       const draft = structuredClone(this.state)
       const value = update(draft)
-      await this.persist(draft)
+      try {
+        await this.persist(draft)
+        this.unflushed = false
+      } catch (error) {
+        if (onFailure === 'rollback') throw error
+        // Discovery cannot replay a transition. Keep its jobs in order so the
+        // next successful snapshot includes them, even if no more models change.
+        this.unflushed = true
+        logger.error('Failed to persist hook events. Retaining queued work in memory.')
+      }
       this.state = draft
       return value
     })
@@ -123,16 +133,16 @@ export class HookService {
     this.events.publish({ events, context: inventory, startup: !before })
   }
 
-  private async dispatch({ events, context: inventory, startup }: Batch<ModelEvent, Inventory>) {
+  private async dispatch({ events, context: inventory, startup }: Batch<ObservedEvent, Inventory>) {
     if (!this.state.length) return
     await this.change(state => {
       for (const entry of state) {
         if (!entry.hook.enabled) continue
         if (startup && entry.hook.startup) enqueue(entry, 'startup', inventory)
-        const matching = events.filter(event => matches(entry.hook, event))
+        const matching = events.flatMap(event => matchingEvent(entry.hook, event) ?? [])
         if (matching.length) enqueue(entry, 'change', inventory, matching)
       }
-    })
+    }, 'retain')
     this.pump()
   }
 
@@ -148,14 +158,22 @@ export class HookService {
   }
 
   async save(value: unknown, id?: string) {
+    // Sync belongs to this save operation and must never become a saved setting.
+    const sync = value && typeof value === 'object' && 'sync' in value ? value.sync : false
+    if (typeof sync !== 'boolean') throw new HookError('Expected a boolean sync option.')
     const saved = await this.change(state => {
       const entry = id ? find(state, id) : undefined
       const hook = parseHook(value, id ?? randomUUID(), this.policy, entry?.hook)
+      const target: Entry = { hook, jobs: [], history: entry?.history ?? [] }
       if (entry) {
-        for (const run of entry.jobs) archive(entry, { ...run, status: 'cancelled' })
-        entry.jobs = []
-        entry.hook = hook
-      } else state.push({ hook, jobs: [], history: [] })
+        for (const run of entry.jobs) archive(target, { ...run, status: 'cancelled' })
+        state[state.indexOf(entry)] = target
+      } else state.push(target)
+      if (sync) {
+        if (!hook.enabled) throw new HookError('Enable this hook first.')
+        if (!this.inventory) throw new HookError('Wait for initial discovery to finish.')
+        enqueue(target, 'manual', this.inventory)
+      }
       return hook.id
     })
     if (id) this.active.get(id)?.abort()
@@ -194,6 +212,13 @@ export class HookService {
   private pump() {
     if (this.stopped || !this.inventory) return
     clearTimeout(this.timer)
+    if (this.unflushed) {
+      // Retry the entire current queue through the same serialized writer.
+      this.timer = setTimeout(() => {
+        void this.change(() => undefined, 'retain').then(() => this.pump())
+      }, 5000)
+      return
+    }
     let wake = Infinity
     for (const { hook, jobs } of this.state) {
       const job = jobs[0]
@@ -259,5 +284,9 @@ export class HookService {
     // Let observers already scheduled by the current discovery cycle enqueue their writes.
     await Promise.resolve()
     await this.writes
+    if (this.unflushed) {
+      await this.change(() => undefined, 'retain')
+      if (this.unflushed) logger.error('Shutting down with unsaved hook events.')
+    }
   }
 }

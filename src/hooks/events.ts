@@ -15,13 +15,19 @@ export const eventTypes = [
   'model.unavailable', 'model.enabled', 'model.disabled',
 ] as const
 export type EventType = typeof eventTypes[number]
-export interface ModelEvent {
-  type: EventType
+interface ModelCopy {
   node: string
-  model: string
   cloud: boolean
   digest?: string
+}
+export interface ModelEvent extends ModelCopy {
+  type: EventType
+  model: string
   previousDigest?: string
+}
+/** A cluster transition may involve several copies. Select the payload's copy per subscription. */
+export interface ObservedEvent extends ModelEvent {
+  copies?: ModelCopy[]
 }
 export interface Inventory {
   models: string[]
@@ -56,20 +62,24 @@ function copies(inventory: Inventory) {
 }
 
 /** Compare complete probe cycles. Moving a copy between nodes does not change cluster membership. */
-export function changes(before: Inventory, after: Inventory): ModelEvent[] {
+export function changes(before: Inventory, after: Inventory): ObservedEvent[] {
   const previous = copies(before)
   const current = copies(after)
-  const events: ModelEvent[] = []
-  const added = new Set(after.models)
-  const removed = new Set(before.models)
-  for (const name of before.models) added.delete(name)
-  for (const name of after.models) removed.delete(name)
+  const events: ObservedEvent[] = []
+  const oldNames = new Set(before.models)
+  const newNames = new Set(after.models)
+  const transitions = new Map<string, { type: EventType; copies: ModelCopy[] }>()
+  function transition(type: 'model.available' | 'model.unavailable', model: string, copy: ModelCopy) {
+    const group = transitions.get(model)
+    if (group) group.copies.push(copy)
+    else transitions.set(model, { type, copies: [copy] })
+  }
   for (const [key, { node, cloud, name: model, enabled, digest }] of current) {
     const old = previous.get(key)
     const details = { node, cloud, model, digest }
     if (!old) {
       events.push({ type: 'model.added', ...details })
-      if (added.delete(model)) events.push({ type: 'model.available', ...details })
+      if (!oldNames.has(model)) transition('model.available', model, { node, cloud, digest })
     } else {
       if (digest && old.digest && digest !== old.digest) {
         events.push({ type: 'model.updated', ...details, previousDigest: old.digest })
@@ -80,7 +90,11 @@ export function changes(before: Inventory, after: Inventory): ModelEvent[] {
   for (const [key, { node, cloud, name: model, digest }] of previous) {
     if (current.has(key)) continue
     events.push({ type: 'model.removed', node, cloud, model, digest })
-    if (removed.delete(model)) events.push({ type: 'model.unavailable', node, cloud, model, digest })
+    if (!newNames.has(model)) transition('model.unavailable', model, { node, cloud, digest })
+  }
+  for (const [model, { type, copies }] of transitions) {
+    copies.sort((a, b) => a.node.localeCompare(b.node))
+    events.push({ type, model, ...copies[0], copies })
   }
   return events
 }
@@ -108,9 +122,17 @@ export interface Subscription {
   source: 'all' | 'local' | 'cloud'
 }
 
-export function matches(hook: Subscription, event: ModelEvent) {
-  return hook.events.includes(event.type) &&
-    (hook.source === 'all' || hook.source === (event.cloud ? 'cloud' : 'local')) &&
-    (!hook.nodes.length || hook.nodes.includes(event.node)) &&
-    (!hook.models.length || hook.models.some(pattern => matchesPattern(event.model, pattern)))
+export function matchingEvent(hook: Subscription, event: ObservedEvent): ModelEvent | undefined {
+  if (!hook.events.includes(event.type)) return
+  if (hook.models.length && !hook.models.some(pattern => matchesPattern(event.model, pattern))) return
+  const accepts = (copy: ModelCopy) =>
+    (hook.source === 'all' || hook.source === (copy.cloud ? 'cloud' : 'local')) &&
+    (!hook.nodes.length || hook.nodes.includes(copy.node))
+  if (!event.copies) return accepts(event) ? event : undefined
+  const copy = event.copies.find(accepts)
+  if (copy) return { type: event.type, model: event.model, ...copy }
+}
+
+export function matches(hook: Subscription, event: ObservedEvent) {
+  return matchingEvent(hook, event) !== undefined
 }

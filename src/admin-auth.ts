@@ -55,10 +55,7 @@ function privateAddress(ip: string) {
 const serverName = hostname().toLowerCase().split('.')[0]
 
 function directLan(req: IncomingMessage, host: string) {
-  // Only the socket peer can qualify. A reverse proxy must use the HTTPS path.
-  const peer = req.socket.remoteAddress ?? ''
-  if (!privateAddress(peer) || peer.replace(/^::ffff:/, '') === process.env.ADMIN_PROXY_IP) return false
-  if (['forwarded', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip'].some(key => key in req.headers)) return false
+  if (!privateAddress(req.socket.remoteAddress ?? '')) return false
 
   // Keep the Host check so unrelated DNS names cannot point at a LAN address.
   const match = /^(?:\[([a-f0-9:.]+)\]|([a-z0-9.-]+))(?::\d{1,5})?$/i.exec(host)
@@ -67,11 +64,21 @@ function directLan(req: IncomingMessage, host: string) {
   return privateAddress(name) || name === serverName || name === serverName + '.local'
 }
 
+function fromAdminProxy(req: IncomingMessage) {
+  const proxy = process.env.ADMIN_PROXY_IP
+  const peer = req.socket.remoteAddress
+  if (!proxy || !peer) return false
+  const family = isIP(proxy)
+  if (!family) return false
+  // Compare addresses, including compressed IPv6 and IPv4-mapped peers.
+  const trusted = new BlockList()
+  trusted.addAddress(proxy, family === 6 ? 'ipv6' : 'ipv4')
+  return trusted.check(peer, isIP(peer) === 6 ? 'ipv6' : 'ipv4')
+}
+
 export function secureTransport(req: IncomingMessage) {
   if ('encrypted' in req.socket && req.socket.encrypted) return true
-  const proxy = process.env.ADMIN_PROXY_IP
-  return !!proxy && req.socket.remoteAddress?.replace(/^::ffff:/, '') === proxy &&
-    req.headers['x-forwarded-proto'] === 'https'
+  return req.headers['x-forwarded-proto'] === 'https' && fromAdminProxy(req)
 }
 
 export class AdminAuth {
@@ -116,6 +123,9 @@ export class AdminAuth {
     const host = req.headers.host ?? ''
     if (req.headers.origin && req.headers.origin !== (secure ? 'https://' : 'http://') + host) return false
     if (secure) return true
+    // Both plaintext exceptions apply only to direct connections, even on loopback.
+    if (fromAdminProxy(req) || Object.keys(req.headers).some(key =>
+      key === 'forwarded' || key === 'x-real-ip' || key.startsWith('x-forwarded-'))) return false
     if (loopback(req)) return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)
     return this.lanHttp && directLan(req, host)
   }

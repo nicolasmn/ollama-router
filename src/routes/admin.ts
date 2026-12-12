@@ -540,6 +540,11 @@ export class WsManager {
 
     this.server.on('connection', (socket, req) => {
       clients.set(socket, req)
+      socket.on('error', () => {
+        // ws starts the close handshake itself on protocol errors.
+        if (socket.readyState === WebSocket.OPEN) socket.terminate()
+        logger.debug('Dashboard WebSocket connection failed')
+      })
       socket.once('close', () => clients.delete(socket))
       socket.send(snapshot())
     })

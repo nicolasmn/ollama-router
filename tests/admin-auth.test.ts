@@ -52,6 +52,30 @@ describe('administrator transport policy', () => {
       'x-forwarded-proto': 'https', origin: 'https://router.example',
     }))).toBe(true)
   })
+
+  it('reserves the localhost HTTP exception for direct connections', () => {
+    const auth = new AdminAuth('')
+    const local = (headers = {}) => peer('::ffff:127.0.0.1', 'localhost:8000', { origin: undefined, ...headers })
+    expect(auth.allowedOrigin(local())).toBe(true)
+    for (const header of ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip']) {
+      expect(auth.allowedOrigin(local({ [header]: 'http' }))).toBe(false)
+    }
+    process.env.ADMIN_PROXY_IP = '127.0.0.1'
+    expect(auth.allowedOrigin(local())).toBe(false)
+    expect(auth.allowedOrigin(local({ 'x-forwarded-proto': 'http' }))).toBe(false)
+    expect(auth.allowedOrigin(local({ 'x-forwarded-proto': 'https' }))).toBe(true)
+  })
+
+  it('recognizes equivalent forms of a configured proxy address', () => {
+    const auth = new AdminAuth('')
+    for (const [proxy, address] of [['::ffff:127.0.0.1', '127.0.0.1'], ['0:0:0:0:0:0:0:1', '::1']]) {
+      process.env.ADMIN_PROXY_IP = proxy
+      expect(auth.allowedOrigin(peer(address, 'localhost'))).toBe(false)
+      expect(auth.allowedOrigin(peer(address, 'router.example', {
+        'x-forwarded-proto': 'https', origin: 'https://router.example',
+      }))).toBe(true)
+    }
+  })
 })
 
 describe('single administrator', () => {
@@ -163,6 +187,23 @@ describe('single administrator', () => {
     expect((await fetch(base + '/admin/inventory', { headers: api })).status).toBe(200)
     expect((await fetch(keyUrl, { method: 'DELETE', headers: api })).ok).toBe(true)
     expect((await fetch(base + '/admin/inventory', { headers: api })).status).toBe(403)
+  })
+
+  it('isolates an oversized dashboard message to the offending socket', async () => {
+    await auth.reset(password)
+    const headers = await login()
+    const connect = () => new WebSocket(base.replace('http:', 'ws:') + '/ws', { headers, origin: base })
+    const healthy = connect()
+    const invalid = connect()
+    await Promise.all([once(healthy, 'message'), once(invalid, 'message')])
+    const closed = once(invalid, 'close')
+    invalid.send(Buffer.alloc(1025))
+    expect((await closed)[0]).toBe(1009)
+    expect((await fetch(base + '/admin/inventory', { headers })).ok).toBe(true)
+    const pong = once(healthy, 'pong')
+    healthy.ping()
+    await pong
+    healthy.close()
   })
 
   it('invalidates all sessions on password changes and limits failed logins', async () => {

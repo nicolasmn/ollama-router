@@ -39,7 +39,9 @@ Direct HTTP administration defaults to localhost. To sign in from a trusted priv
 
 Connect directly using the router's private IP, short hostname or its `.local` name, for example `http://192.168.1.5:8000`. The client address must be in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`. Sign-in is still required. **HTTP exposes passwords, session cookies and API keys in transit.** Only enable it on a trusted network. Turning it off disconnects LAN HTTP dashboards.
 
-For remote administration, terminate HTTPS at a trusted reverse proxy, set `ADMIN_PROXY_IP` to the proxy's exact source IP, preserve the original Host including any nondefault port, overwrite `X-Forwarded-Proto` with `https` on TLS connections, and forward WebSocket upgrades for `/ws`. Restrict access to the backend port. The native `/api/*` and `/v1/*` routes, including model changes, and `/health` remain public. Only expose them to trusted clients.
+For remote administration, terminate HTTPS at a trusted reverse proxy, set `ADMIN_PROXY_IP` to the proxy's exact source IP, preserve the original Host including any nondefault port, overwrite `X-Forwarded-Proto` with `https` on TLS connections, and forward WebSocket upgrades for `/ws`. Requests from that IP or with forwarding headers cannot use the direct HTTP exceptions, even on localhost. Restrict access to the backend port.
+
+The native `/api/*` and `/v1/*` routes, including model changes, and `/health` remain public. Only expose them to trusted clients.
 
 ## Operate the router
 
@@ -63,7 +65,7 @@ install -m 755 examples/sync-models.mjs hooks/sync-models.mjs
 
 For systemd, use `sudo install -m 755 examples/sync-models.mjs /var/lib/ollama-router/hooks/sync-models.mjs` after registering or updating the service. Only install trusted scripts. The router runs them directly under its own account with a minimal environment containing `PATH`. It ignores subdirectories, hidden files and symbolic links. Restrict write access to this directory.
 
-In **Settings → Hooks**, choose **Add hook**, enter a name and keep **model.added** and **model.removed** selected. Choose **Run script**, select `sync-models.mjs` and enable **Synchronize after saving** to create the initial catalog. Enable **Run on startup** to catch up after downtime. The example writes `model-catalog.json` next to the executable. It ignores test deliveries.
+In **Settings → Hooks**, choose **Add hook**, enter a name and keep **model.added** and **model.removed** selected. Choose **Run script**, select `sync-models.mjs` and enable **Synchronize after saving** to create the initial catalog. The router saves the hook and queues that synchronization in one write. Enable **Run on startup** to catch up after downtime. The example writes `model-catalog.json` next to the executable. It ignores test deliveries.
 
 ### Triggers and filters
 
@@ -79,6 +81,8 @@ Initial discovery establishes a baseline. Selected cloud models count as copies.
 The router compares successful inventory snapshots. Direct changes on Ollama nodes appear at the next probe. Successful model-management requests through the router also schedule a refresh. Changes reversed between probes may go unseen. Multiple changes in a cycle produce one batch per matching hook.
 
 Use comma-separated model patterns with `*` for any text. Filter on node URLs and local or cloud source. Values within one category match independently, and all categories must match. Empty filters match everything. Every delivery includes the full resulting inventory, including models outside the filters.
+
+If several copies appear or disappear together, each hook receives at most one availability event per model. The same copy must match both the node and source filters. The event names the first matching node in URL order.
 
 ### Webhooks and delivery
 
@@ -106,7 +110,9 @@ Scripts read a JSON object from standard input. Webhooks receive the same JSON v
 
 **Test** executes the real action with a sample event and `trigger: "test"`, even for disabled hooks. **Run now** sends a `manual` synchronization. Startup and manual deliveries have an empty events array. The execution history includes the latest 100 completed runs per hook plus outstanding jobs.
 
-Hooks run independently. Each hook processes one batch at a time and combines incoming changes while busy. The defaults are a 30-second timeout and three retries after 5, 15 and 60 seconds. Further configured retries wait 60 seconds each. Exit code zero or HTTP 2xx indicates success. Pending work resumes on restart. A crash can repeat a delivery, so deduplicate using `deliveryId`. Manual retries resend the original payload, which can be older than the current inventory. Use **Run now** for a fresh snapshot.
+Hooks run independently. Each hook processes one batch at a time and combines incoming changes while busy. The defaults are a 30-second timeout and three retries after 5, 15 and 60 seconds. Further configured retries wait 60 seconds each. Exit code zero or HTTP 2xx indicates success. Manual retries resend the original payload, which can be older than the current inventory. Use **Run now** for a fresh snapshot.
+
+The router saves jobs before delivery and resumes saved work on restart. If a queue write fails, it keeps new inventory events in memory and retries the write after five seconds. Stopping the router before storage recovers can lose unsaved events. A crash can repeat a delivery, so deduplicate using `deliveryId`.
 
 Editing or disabling a hook cancels its pending runs. Deleting a hook also removes its history. Configuration, credentials, history and pending deliveries live in the owner-only `hooks.json` next to `METRICS_FILE`. Protect the file and backups as secrets. Avoid sharing the same file between router processes.
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals'
 import { createHmac } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createApp } from '../src/app.js'
 import { HookBus } from '../src/hooks/bus.js'
 import { parseHook, scripts, type Policy } from '../src/hooks/actions.js'
-import { changes, matches, snapshot, type Payload } from '../src/hooks/events.js'
+import { changes, matches, matchingEvent, snapshot, type Payload } from '../src/hooks/events.js'
 import { HookService } from '../src/hooks/service.js'
 import { ModelInfo, ModelProfile } from '../src/models.js'
 import { disabledModelsStore } from '../src/routing-state.js'
@@ -78,6 +78,22 @@ describe('inventory events', () => {
     expect(matches(filter, { ...event, node: cloud })).toBe(false)
     expect(matches(filter, { ...event, type: 'model.removed' })).toBe(false)
   })
+
+  it.each(['model.available', 'model.unavailable'] as const)('filters %s against all affected copies in either node order', type => {
+    const filter = { models: ['demo'], nodes: [] as string[], source: 'all' as const, events: [type] }
+    const empty = snapshot(new Map())
+    const full = snapshot(makeDiscovery({ [node]: { demo: {} }, [cloud]: { demo: {} } }, [cloud]).getNodes())
+    for (const inventory of [full, { ...full, nodes: [...full.nodes].reverse() }]) {
+      const batch = type === 'model.available' ? changes(empty, inventory) : changes(inventory, empty)
+      const transitions = batch.filter(event => matches(filter, event))
+      expect(transitions).toHaveLength(1)
+      const [event] = transitions
+      expect(matchingEvent({ ...filter, source: 'cloud' }, event)).toMatchObject({ node: cloud, cloud: true })
+      expect(matchingEvent({ ...filter, nodes: [node] }, event)).toMatchObject({ node, cloud: false })
+      expect(matches({ ...filter, nodes: [node], source: 'cloud' }, event)).toBe(false)
+      expect(matchingEvent(filter, event)).not.toHaveProperty('copies')
+    }
+  })
 })
 
 describe('hook delivery', () => {
@@ -99,6 +115,78 @@ describe('hook delivery', () => {
     if (server) await close(server)
     server = undefined
     rmSync(directory, { recursive: true, force: true })
+  })
+
+  // A directory at the destination makes atomic replacement fail even when running as root.
+  function interruptStorage() {
+    renameSync(file, file + '.backup')
+    mkdirSync(file)
+    return () => {
+      rmSync(file, { recursive: true })
+      renameSync(file + '.backup', file)
+    }
+  }
+
+  it('retains ordered changes through a failed write and retries without another transition', async () => {
+    const output = join(directory, 'capture')
+    install('cat >> "' + output + '"')
+    await service.save(script)
+    const nodes = makeDiscovery({ [node]: {} }).getNodes()
+    service.observe(nodes)
+    const restore = interruptStorage()
+    nodes.get(node)!.models.set('demo', model())
+    service.observe(nodes)
+    await waitFor(() => runs()[0]?.events.length === 1)
+    const deliveryId = runs()[0].deliveryId
+    nodes.get(node)!.models.clear()
+    service.observe(nodes)
+    await waitFor(() => runs()[0]?.events.length === 2)
+    expect(runs()[0].attempts).toBe(0)
+    restore()
+    service.observe(nodes)
+    await waitFor(() => runs()[0]?.status === 'success')
+    const payload: Payload = JSON.parse(readFileSync(output, 'utf8'))
+    expect(payload.deliveryId).toBe(deliveryId)
+    expect(payload.events.map(event => event.type)).toEqual(['model.added', 'model.removed'])
+    expect(payload.inventory.models).toEqual([])
+    expect(runs()).toHaveLength(1)
+  })
+
+  it('resumes saved jobs and startup deliveries after a failed startup write', async () => {
+    install('exit 0')
+    await service.save({ ...script, startup: true })
+    service.observe(new Map())
+    await service.stop()
+    const original = runs()[0].deliveryId
+    service = new HookService(file, policy)
+    const restore = interruptStorage()
+    service.observe(new Map())
+    await waitFor(() => runs().length === 2)
+    restore()
+    await waitFor(() => runs().filter(run => run.status === 'success').length === 2)
+    expect(runs()[1].deliveryId).toBe(original)
+    expect(runs()[0].trigger).toBe('startup')
+  })
+
+  it('saves a hook and initial synchronization together or neither', async () => {
+    install('exit 0')
+    const withSync = { ...script, sync: true }
+    await expect(service.save(withSync)).rejects.toThrow('initial discovery')
+    expect(service.list().hooks).toHaveLength(0)
+    service.observe(new Map())
+    await expect(service.save({ ...script, sync: 'true' })).rejects.toThrow('boolean')
+    await expect(service.save({ ...withSync, enabled: false })).rejects.toThrow('Enable')
+    const id = await service.save(withSync)
+    await waitFor(() => runs()[0]?.status === 'success')
+    expect(service.list().hooks).toHaveLength(1)
+    expect(service.list().hooks[0]).not.toHaveProperty('sync')
+    expect(runs()).toHaveLength(1)
+    expect(runs()[0].trigger).toBe('manual')
+    const restore = interruptStorage()
+    await expect(service.save({ ...withSync, name: 'Updated' }, id)).rejects.toThrow()
+    restore()
+    expect(service.list().hooks[0].name).toBe(script.name)
+    expect(runs()).toHaveLength(1)
   })
 
   it('only accepts listed executables and exact allowed webhook origins', () => {
@@ -242,6 +330,10 @@ it('detects changes from public Ollama writes and ignores malformed or failed pr
     const invalid = await postJson(base, '/admin/hooks', {}, headers)
     expect(invalid.status).toBe(400)
     expect(await invalid.json()).toHaveProperty('error')
+    const disabled = await postJson(base, '/admin/hooks', { ...script, enabled: false, sync: true }, headers)
+    expect(disabled.status).toBe(400)
+    expect(await disabled.json()).toHaveProperty('error')
+    expect(hooks.list().hooks).toHaveLength(0)
     const created = await postJson(base, '/admin/hooks', { ...script, events: [...script.events, 'model.updated'] }, headers)
     expect(created.status).toBe(201)
     const { id } = await created.json()
@@ -271,6 +363,14 @@ it('detects changes from public Ollama writes and ignores malformed or failed pr
     expect(local.models.size).toBe(0)
     await waitFor(() => runs().length === 3 && runs()[0].status === 'success')
     expect(runs()[0].events[0].type).toBe('model.removed')
+    const edited = await fetch(base + '/admin/hooks/' + id, {
+      method: 'PUT', headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ ...script, sync: true }),
+    })
+    expect(await edited.json()).toEqual({ id })
+    await waitFor(() => runs().length === 4 && runs()[0].status === 'success')
+    expect(runs()[0].trigger).toBe('manual')
+    expect(hooks.list().hooks).toHaveLength(1)
     expect((await fetch(base + '/admin/hooks/' + id, { method: 'DELETE', headers })).status).toBe(204)
     expect(hooks.list().hooks).toHaveLength(0)
   } finally {

@@ -91,10 +91,10 @@ class HooksView extends LitElement {
       timeout: Number(form.get('timeout')), retries: Number(form.get('retries')), action,
     }
     const sync = form.has('sync') && value.enabled
-    this.perform(async () => {
-      const saved = await request(id ? '/' + id : '', id ? 'PUT' : 'POST', value)
-      if (sync) await request('/' + saved.id + '/manual', 'POST')
-    }, sync ? 'Hook saved and synchronization queued.' : 'Hook saved.')
+    this.perform(
+      () => request(id ? '/' + id : '', id ? 'PUT' : 'POST', { ...value, sync }),
+      sync ? 'Hook saved and synchronization queued.' : 'Hook saved.',
+    )
   }
 
   renderAction(hook) {
