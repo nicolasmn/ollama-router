@@ -1,12 +1,58 @@
-import { afterEach, beforeEach, describe, expect, it } from '@jest/globals'
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import type { IncomingMessage } from 'node:http'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { request } from 'undici'
 import { WebSocket } from 'ws'
 import { AdminAuth } from '../src/admin-auth.js'
 import { createApp, type AppResult } from '../src/app.js'
 import { close, postJson, startServer } from './fixtures.js'
+
+describe('administrator transport policy', () => {
+  const peer = (remoteAddress: string, host: string, headers = {}) => ({
+    socket: { remoteAddress }, headers: { host, origin: 'http://' + host, ...headers },
+  } as IncomingMessage)
+
+  beforeEach(() => {
+    jest.replaceProperty(process, 'env', { ...process.env })
+    delete process.env.ADMIN_ALLOW_LAN_HTTP
+    delete process.env.ADMIN_PROXY_IP
+  })
+  afterEach(() => { jest.restoreAllMocks() })
+
+  it('only enables direct private addresses on explicit opt-in', () => {
+    const lan = peer('192.168.1.25', '192.168.1.5:8000')
+    expect(new AdminAuth('').allowedOrigin(lan)).toBe(false)
+    process.env.ADMIN_ALLOW_LAN_HTTP = 'false'
+    expect(new AdminAuth('').allowedOrigin(lan)).toBe(false)
+    process.env.ADMIN_ALLOW_LAN_HTTP = 'true'
+    const auth = new AdminAuth('')
+    expect(auth.allowedOrigin(lan)).toBe(true)
+    expect(auth.allowedOrigin(peer('::ffff:10.1.2.3', '10.0.0.5'))).toBe(true)
+    expect(auth.allowedOrigin(peer('fd12::2', '[fd12::1]:8000'))).toBe(true)
+    expect(auth.allowedOrigin(peer('172.31.0.2', hostname().split('.')[0] + '.local:8000'))).toBe(true)
+    for (const address of ['172.15.255.255', '172.32.0.1', '203.0.113.1', '::ffff:203.0.113.1', '2001:db8::1', '']) {
+      expect(auth.allowedOrigin(peer(address, '192.168.1.5:8000'))).toBe(false)
+    }
+    expect(auth.allowedOrigin(peer('192.168.1.25', 'unrelated.example'))).toBe(false)
+    expect(auth.allowedOrigin(peer('192.168.1.25', '192.168.1.5', { origin: 'http://other.example' }))).toBe(false)
+  })
+
+  it('keeps the proxy on HTTPS and rejects forwarded HTTP clients', () => {
+    const auth = new AdminAuth('')
+    auth.allowLanHttp = true
+    const host = '10.0.0.1'
+    expect(auth.allowedOrigin(peer('10.0.0.2', host, { 'x-forwarded-for': '10.0.0.3' }))).toBe(false)
+    expect(auth.allowedOrigin(peer('203.0.113.1', host, { 'x-forwarded-for': '10.0.0.3' }))).toBe(false)
+    process.env.ADMIN_PROXY_IP = '10.0.0.2'
+    expect(auth.allowedOrigin(peer('::ffff:10.0.0.2', host))).toBe(false)
+    expect(auth.allowedOrigin(peer('10.0.0.2', 'router.example', {
+      'x-forwarded-proto': 'https', origin: 'https://router.example',
+    }))).toBe(true)
+  })
+})
 
 describe('single administrator', () => {
   const password = 'a long test password'
@@ -54,6 +100,46 @@ describe('single administrator', () => {
     expect((await postJson(base, '/api/pull', { model: 'test' })).status).toBe(503)
     const socket = new WebSocket(base.replace('http:', 'ws:') + '/ws')
     await expect(once(socket, 'open')).rejects.toThrow('401')
+  })
+
+  it('applies LAN HTTP changes to login, protected routes and live sockets', async () => {
+    await auth.reset(password)
+    const admin = await login()
+    const enable = await fetch(base + '/admin/settings', {
+      method: 'PATCH', headers: { ...admin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowLanHttp: true }),
+    })
+    expect((await enable.json()).values.allowLanHttp).toBe(true)
+
+    // Keep the test server on loopback and simulate the peer seen on a dual-stack LAN listener.
+    app.server.on('connection', socket => Object.defineProperty(socket, 'remoteAddress', { value: '::ffff:192.168.7.23' }))
+    const host = '192.168.7.1:8000'
+    const origin = 'http://' + host
+    const headers = { host, origin, 'content-type': 'application/json' }
+    const page = await request(base, { headers })
+    expect(await page.body.text()).toContain('Administrator sign in')
+    const denied = await request(base + '/admin/inventory', { headers })
+    expect(denied.statusCode).toBe(403)
+    await denied.body.dump()
+    const loginResponse = await request(base + '/login', { method: 'POST', headers, body: JSON.stringify({ password }) })
+    expect(loginResponse.statusCode).toBe(200)
+    await loginResponse.body.dump()
+    const cookie = String(loginResponse.headers['set-cookie'])
+    expect(cookie).toContain('HttpOnly')
+    expect(cookie).not.toContain('Secure')
+    const signedIn = { ...headers, cookie: cookie.split(';')[0] }
+    const socket = new WebSocket(base.replace('http:', 'ws:') + '/ws', { headers: signedIn, origin })
+    await once(socket, 'message')
+    const disconnected = once(socket, 'close')
+    const disable = await request(base + '/admin/settings', {
+      method: 'PATCH', headers: signedIn, body: JSON.stringify({ allowLanHttp: false }),
+    })
+    expect(disable.statusCode).toBe(200)
+    await disable.body.dump()
+    expect((await disconnected)[0]).toBe(4001)
+    const blocked = await request(base, { headers: signedIn })
+    expect(blocked.statusCode).toBe(403)
+    await blocked.body.dump()
   })
 
   it('persists hashed credentials and closes live connections at logout', async () => {

@@ -10,7 +10,7 @@ import { RequestHistoryManager } from './request-history.js'
 import { RequestRouter } from './request-router.js'
 import type { Policy } from './hooks/actions.js'
 import { HookService } from './hooks/service.js'
-import { AdminAuth, allowedOrigin } from './admin-auth.js'
+import { AdminAuth } from './admin-auth.js'
 import { authentication, requireAdmin } from './routes/auth.js'
 import { readFileSync } from 'node:fs'
 import { setupInferenceRoutes } from './routes/inference.js'
@@ -139,6 +139,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
   const auth = new AdminAuth(config.authFile ?? join(dataDir, 'admin-auth.json'))
   if (!auth.configured) logger.warn('Dashboard locked. Set the administrator password with npm run admin:password.')
   const settings = new RouterSettingsStore({
+    allowLanHttp: auth.allowLanHttp,
     maxConcurrentPerNode: config.maxConcurrentPerNode,
     fallbackToAuto: ROUTER_FALLBACK_TO_AUTO,
     inferenceTimeout: INFERENCE_TIMEOUT,
@@ -147,6 +148,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
     networkScanInterval: config.networkScanInterval,
     networkScanIntervalActive: DEFAULT_SCAN_INTERVAL_ACTIVE,
   }, config.settingsFile ?? join(dataDir, 'router-settings.json'), (values) => {
+    auth.allowLanHttp = values.allowLanHttp
     loadManager.setMaxConcurrentPerNode(values.maxConcurrentPerNode)
     discoveryManager.configureDiscovery(values)
     requestRouter.setFallbackToAuto(values.fallbackToAuto)
@@ -265,8 +267,8 @@ export function createRoutes(
   app.post('/login', express.json({ limit: '4kb' }), authentication(auth))
   app.get('/', (req, res) => {
     res.set({ 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY' })
-    if (!allowedOrigin(req)) {
-      res.status(403).type('text').send('Use HTTPS for remote administration or connect from localhost.')
+    if (!auth.allowedOrigin(req)) {
+      res.status(403).type('text').send('Use HTTPS or localhost. Direct HTTP on a trusted LAN must be enabled in Settings → Security or with ADMIN_ALLOW_LAN_HTTP=true.')
       return
     }
     res.type('html').send(auth.authorized(req) ? DASHBOARD_HTML : LOGIN_HTML)

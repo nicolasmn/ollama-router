@@ -55,7 +55,7 @@ describe('dashboard settings', () => {
     expect((await fetch(url)).status).toBe(403)
     expect((await fetch(url, { method: 'PATCH' })).status).toBe(403)
     for (const input of [
-      { maxConcurrentPerNode: 0 }, { fallbackToAuto: 'false' }, { inferenceTimeout: -1 },
+      { maxConcurrentPerNode: 0 }, { fallbackToAuto: 'false' }, { allowLanHttp: 'true' }, { inferenceTimeout: -1 },
       { maxConcurrentPerNode: 8, OLLAMA_CLOUD_API_KEY: 'example' }, { discoveryInterval: 2 ** 31 },
     ]) {
       expect((await patch(input)).status).toBe(400)
@@ -67,7 +67,7 @@ describe('dashboard settings', () => {
   })
 
   it('applies edits live, reloads overrides at startup, and restores defaults', async () => {
-    const edits = { autoDiscover: false, networkScanInterval: 7000, maxConcurrentPerNode: 1, inferenceTimeout: 0 }
+    const edits = { allowLanHttp: true, autoDiscover: false, networkScanInterval: 7000, maxConcurrentPerNode: 1, inferenceTimeout: 0 }
     const { load, discovery } = application.managers
     load.incrementLoad('node')
     const response = await patch(edits)

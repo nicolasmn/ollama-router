@@ -45,6 +45,9 @@ const sections = {
     title: 'Security',
     description: 'Manage access to the administrator account.',
     icon: 'M12 3 4 6v6q0 6 8 10 8-4 8-10V6zM9 12l2 2 4-5',
+    fields: [
+      { key: 'allowLanHttp', label: 'Allow HTTP on the local network', help: 'Only use on a trusted private network. HTTP sends passwords, sessions and API keys without encryption.', toggle: true },
+    ],
   },
   installation: {
     title: 'Installation',
@@ -217,7 +220,6 @@ export class SettingsView extends LitElement {
 
   renderPanel(section) {
     if (this.active === 'hooks') return html`<hooks-view></hooks-view>`
-    if (this.active === 'security') return html`<security-view></security-view>`
     if (this.active !== 'display' && (this.loading || this.loadError || !this.snapshot)) {
       return html`<div class="settings-placeholder" role="status">${this.loadError || 'Loading settings…'}
         ${this.loadError ? html`<button type="button" class="settings-button" @click=${this.load}>Retry</button>` : nothing}</div>`
@@ -258,6 +260,7 @@ export class SettingsView extends LitElement {
         <section class="panel settings-panel" aria-labelledby="settings-panel-title">
           <div class="settings-heading"><h3 id="settings-panel-title">${section.title}</h3><p>${section.description}</p></div>
           ${this.renderPanel(section)}
+          ${this.active === 'security' ? html`<security-view></security-view>` : nothing}
         </section>
       </div>
     </div>`

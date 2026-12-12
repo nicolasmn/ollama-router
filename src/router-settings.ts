@@ -3,6 +3,7 @@ import { dirname } from 'node:path'
 import { createLogger } from './logger.js'
 
 export interface RouterSettings {
+  allowLanHttp: boolean
   maxConcurrentPerNode: number
   fallbackToAuto: boolean
   inferenceTimeout: number

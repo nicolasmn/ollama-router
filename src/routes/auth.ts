@@ -1,5 +1,5 @@
 import express from 'express'
-import { AdminAuth, allowedOrigin, COOKIE, passwordRule, secureTransport, SESSION_MS, validPassword } from '../admin-auth.js'
+import { AdminAuth, COOKIE, passwordRule, secureTransport, SESSION_MS, validPassword } from '../admin-auth.js'
 
 const json = express.json({ limit: '4kb' })
 
@@ -17,8 +17,8 @@ export function requireAdmin(auth: AdminAuth): express.RequestHandler {
 export function authentication(auth: AdminAuth, change = false): express.RequestHandler {
   return async (req, res) => {
     res.set('Cache-Control', 'no-store')
-    if (!allowedOrigin(req) || !req.is('application/json')) {
-      res.status(403).json({ error: 'Use HTTPS or connect from localhost.' })
+    if (!auth.allowedOrigin(req) || !req.is('application/json')) {
+      res.status(403).json({ error: 'Sign in from an allowed origin using JSON.' })
       return
     }
     if (change && !validPassword(req.body?.newPassword)) {

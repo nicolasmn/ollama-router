@@ -1,6 +1,8 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
+import { BlockList, isIP } from 'node:net'
+import { hostname } from 'node:os'
 import { writePrivateJson } from './private-file.js'
 
 export const SESSION_MS = 7 * 24 * 60 * 60 * 1000
@@ -39,6 +41,32 @@ function loopback(req: IncomingMessage) {
   return ['::1', '127.0.0.1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '')
 }
 
+const privateNetworks = new BlockList()
+privateNetworks.addSubnet('10.0.0.0', 8)
+privateNetworks.addSubnet('172.16.0.0', 12)
+privateNetworks.addSubnet('192.168.0.0', 16)
+privateNetworks.addSubnet('fc00::', 7, 'ipv6')
+
+function privateAddress(ip: string) {
+  const family = isIP(ip)
+  return family !== 0 && privateNetworks.check(ip, family === 6 ? 'ipv6' : 'ipv4')
+}
+
+const serverName = hostname().toLowerCase().split('.')[0]
+
+function directLan(req: IncomingMessage, host: string) {
+  // Only the socket peer can qualify. A reverse proxy must use the HTTPS path.
+  const peer = req.socket.remoteAddress ?? ''
+  if (!privateAddress(peer) || peer.replace(/^::ffff:/, '') === process.env.ADMIN_PROXY_IP) return false
+  if (['forwarded', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip'].some(key => key in req.headers)) return false
+
+  // Keep the Host check so unrelated DNS names cannot point at a LAN address.
+  const match = /^(?:\[([a-f0-9:.]+)\]|([a-z0-9.-]+))(?::\d{1,5})?$/i.exec(host)
+  if (!match) return false
+  const name = (match[1] ?? match[2]).toLowerCase()
+  return privateAddress(name) || name === serverName || name === serverName + '.local'
+}
+
 export function secureTransport(req: IncomingMessage) {
   if ('encrypted' in req.socket && req.socket.encrypted) return true
   const proxy = process.env.ADMIN_PROXY_IP
@@ -46,14 +74,8 @@ export function secureTransport(req: IncomingMessage) {
     req.headers['x-forwarded-proto'] === 'https'
 }
 
-export function allowedOrigin(req: IncomingMessage) {
-  const secure = secureTransport(req)
-  const host = req.headers.host ?? ''
-  if (!secure && !(loopback(req) && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host))) return false
-  return !req.headers.origin || req.headers.origin === (secure ? 'https://' : 'http://') + host
-}
-
 export class AdminAuth {
+  private lanHttp = process.env.ADMIN_ALLOW_LAN_HTTP === 'true'
   private attempts: number[] = []
   private verifying = false
   private listeners = new Set<() => void>()
@@ -82,8 +104,24 @@ export class AdminAuth {
 
   get configured() { return !!this.read() }
 
+  get allowLanHttp() { return this.lanHttp }
+  set allowLanHttp(enabled: boolean) {
+    if (enabled === this.lanHttp) return
+    this.lanHttp = enabled
+    for (const listener of this.listeners) listener()
+  }
+
+  allowedOrigin(req: IncomingMessage): boolean {
+    const secure = secureTransport(req)
+    const host = req.headers.host ?? ''
+    if (req.headers.origin && req.headers.origin !== (secure ? 'https://' : 'http://') + host) return false
+    if (secure) return true
+    if (loopback(req)) return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)
+    return this.lanHttp && directLan(req, host)
+  }
+
   authorized(req: IncomingMessage): boolean {
-    if (!allowedOrigin(req)) return false
+    if (!this.allowedOrigin(req)) return false
     const state = this.read()
     if (!state) return false
     const authorization = req.headers.authorization

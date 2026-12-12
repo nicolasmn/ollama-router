@@ -35,7 +35,11 @@ The dashboard, its WebSocket and all `/admin/*` endpoints require the single adm
 
 Use **Settings → Security** to change the password, revoke sessions or generate a single API key. Copy the key when it appears and pass it to scripts as `Authorization: Bearer <key>`. Revoking the key takes effect immediately. Sessions expire after seven days. Changing the password in Settings signs out every browser and preserves the API key.
 
-Use localhost for direct HTTP administration. For remote administration, terminate HTTPS at a trusted reverse proxy, set `ADMIN_PROXY_IP` to the proxy's exact source IP, preserve the original Host including any nondefault port, overwrite `X-Forwarded-Proto` with `https` on TLS connections, and forward WebSocket upgrades for `/ws`. Restrict access to the backend port. The native `/api/*` and `/v1/*` routes, including model changes, and `/health` remain public. Only expose them to trusted clients.
+Direct HTTP administration defaults to localhost. To sign in from a trusted private network, enable **Settings → Security → Allow HTTP on the local network** and save. For first-time access to a headless server, set `ADMIN_ALLOW_LAN_HTTP=true` in `.env` or `/etc/ollama-router.env` and restart the router. A saved dashboard override takes precedence.
+
+Connect directly using the router's private IP, short hostname or its `.local` name, for example `http://192.168.1.5:8000`. The client address must be in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`. Sign-in is still required. **HTTP exposes passwords, session cookies and API keys in transit.** Only enable it on a trusted network. Turning it off disconnects LAN HTTP dashboards.
+
+For remote administration, terminate HTTPS at a trusted reverse proxy, set `ADMIN_PROXY_IP` to the proxy's exact source IP, preserve the original Host including any nondefault port, overwrite `X-Forwarded-Proto` with `https` on TLS connections, and forward WebSocket upgrades for `/ws`. Restrict access to the backend port. The native `/api/*` and `/v1/*` routes, including model changes, and `/health` remain public. Only expose them to trusted clients.
 
 ## Operate the router
 
