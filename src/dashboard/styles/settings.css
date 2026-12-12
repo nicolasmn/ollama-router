@@ -135,3 +135,27 @@ main[hidden] { display: none; }
   .setting-switch { appearance: auto; }
   .setting-switch::before { display: none; }
 }
+
+.login-page { min-height: 100dvh; display: grid; place-items: center; padding: 1rem; }
+.login-panel { width: min(100%, 24rem); }
+.login-panel h1 { margin-top: 1rem; font-size: 1.4rem; }
+.login-panel [role=alert] { color: var(--red); }
+.login-panel [role=alert]:empty { display: none; }
+.security-fields {
+  display: grid;
+  gap: 1rem;
+  padding: clamp(1.25rem, 3vw, 1.65rem);
+  border-top: 1px solid var(--border);
+}
+.security-fields label { display: grid; gap: 0.4rem; color: #b7c6de; font-size: 0.86rem; }
+.security-fields input {
+  background: var(--bg);
+  border: 1px solid #53617b;
+  color: var(--text);
+  border-radius: 0.45rem;
+  padding: 0.65rem;
+  font-size: 1rem;
+  width: 100%;
+}
+.security-fields .settings-button { min-height: 2.7rem; }
+security-view .setting-row { flex-wrap: wrap; gap: 0.75rem; }

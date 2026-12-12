@@ -9,6 +9,7 @@ Use Node.js 22 or 24 and npm. From the repository root:
 ```sh
 npm ci
 npm run build
+npm run admin:password
 npm start
 ```
 
@@ -28,6 +29,14 @@ List models with `GET /v1/models` or `GET /api/tags`. Choose a pulled model by n
 
 Streaming uses one selected host. Non-streaming inference can retry another eligible host. The router also accepts stateless Responses requests and audio requests. See the [registered routes](src/app.ts) and [HTTP examples in the test suite](tests/pass-through-routes.test.ts).
 
+## Administrator access
+
+The dashboard, its WebSocket and all `/admin/*` endpoints require the single administrator account. On a new installation or upgrade, run `npm run admin:password` after building, then visit the dashboard and enter your password. The username is always `admin`. Until setup finishes, administration stays locked. The local command also resets a forgotten password and invalidates all sessions and the API key. It accepts a password on standard input for provisioning. Keep the owner-only `admin-auth.json` next to `METRICS_FILE` private.
+
+Use **Settings → Security** to change the password, revoke sessions or generate a single API key. Copy the key when it appears and pass it to scripts as `Authorization: Bearer <key>`. Revoking the key takes effect immediately. Sessions expire after seven days. Changing the password in Settings signs out every browser and preserves the API key.
+
+Use localhost for direct HTTP administration. For remote administration, terminate HTTPS at a trusted reverse proxy, set `ADMIN_PROXY_IP` to the proxy's exact source IP, preserve the original Host including any nondefault port, overwrite `X-Forwarded-Proto` with `https` on TLS connections, and forward WebSocket upgrades for `/ws`. Restrict access to the backend port. The native `/api/*` and `/v1/*` routes, including model changes, and `/health` remain public. Only expose them to trusted clients.
+
 ## Operate the router
 
 - Open **Settings** in the dashboard to change request concurrency, inference timeouts, model fallback and discovery intervals. On mobile, open the menu in the header to choose a settings section. **Save changes** applies the current section immediately. Overrides are stored in `router-settings.json` next to the metrics file. **Restore defaults** followed by **Save changes** returns that section to the startup configuration.
@@ -37,11 +46,11 @@ Streaming uses one selected host. Non-streaming inference can retry another elig
 - Search **Nodes** by host or model name. On phones, use the bottom navigation to jump between sections.
 - To route the next request to a specific model, expand its node and choose **Use next** (the arrow button on desktop). Choose **Cancel** to clear the override. Scripts can set, inspect and clear it with POST, GET and DELETE on `/admin/force-model`. POST accepts a JSON body such as `{"model":"llama3.2"}`.
 - If models repeatedly evict one another, inspect the node’s loaded models, memory source and measured footprints in the inventory. Discovery samples can miss loads between probes. Set `OLLAMA_NODE_MEMORY_GB` using the memory Ollama can allocate on that node.
-- The request list and WebSocket feed expose summaries. The dashboard fetches message threads separately from `GET /admin/requests/:id` using the cookie issued at `/`. Anyone who can load the dashboard can obtain that cookie.
+- The request list and WebSocket feed expose summaries. The dashboard fetches message threads separately from `GET /admin/requests/:id` using the signed-in session.
 
 ## Linux systemd service
 
-Register the service with `sudo node scripts/service.js register`. Configure remote nodes in `/etc/ollama-router.env`. Updates preserve that file. After pulling changes, run `sudo node scripts/service.js update`. Inspect logs with `journalctl -u ollama-router -f`.
+Register the service with `sudo node scripts/service.js register`. Set or reset the password with `sudo node scripts/service.js password`. Configure remote nodes in `/etc/ollama-router.env`. Updates preserve that file. After pulling changes, run `sudo node scripts/service.js update`. Inspect logs with `journalctl -u ollama-router -f`.
 
 Run `npm run service -- --help` for lifecycle and removal commands. The `--purge` option also removes installed data, configuration and the service user.
 

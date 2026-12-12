@@ -1,10 +1,11 @@
 // admin.ts - Internal admin + inventory routes
 import express, { type Router } from 'express'
 import { request as undiciRequest } from 'undici'
-import { timingSafeEqual } from 'node:crypto'
+import type { AdminAuth } from '../admin-auth.js'
+import { requireAdmin, securityRoutes } from './auth.js'
 import { WebSocket, WebSocketServer } from 'ws'
 import { createReadStream } from 'node:fs'
-import type { IncomingHttpHeaders, Server } from 'node:http'
+import type { IncomingMessage, Server } from 'node:http'
 import type { DiscoveryManager } from '../discovery-manager.js'
 import { disabledModelsStore, forceModelStore, type LoadManager } from '../routing-state.js'
 import type { RequestEntry, RequestHistoryManager } from '../request-history.js'
@@ -25,22 +26,7 @@ export interface AdminRouterDeps {
   discoveryManager: DiscoveryManager
   loadManager: LoadManager
   requestHistoryManager: RequestHistoryManager
-  /** Dashboard gate cookie value (see app.ts). */
-  dashboardSecret: string
-}
-
-/** True if the request carries the dashboard session token cookie. */
-function isDashboardClient(req: { headers: IncomingHttpHeaders }, secret: string): boolean {
-  const header = req.headers.cookie ?? ''
-  let sent: string | undefined
-  for (const part of header.split(';')) {
-    const idx = part.indexOf('=')
-    if (idx > 0 && part.slice(0, idx).trim() === 'dashboard_token') sent = part.slice(idx + 1).trim()
-  }
-  if (!sent) return false
-  const actual = Buffer.from(sent)
-  const expected = Buffer.from(secret)
-  return actual.length === expected.length && timingSafeEqual(actual, expected)
+  auth: AdminAuth
 }
 
 // HTTP inventory includes learned memory. WebSocket snapshots trade those
@@ -93,21 +79,15 @@ export function createAdminRouter({
   discoveryManager,
   loadManager,
   requestHistoryManager,
-  dashboardSecret,
+  auth,
   settings,
 }: AdminRouterDeps): Router {
   const r = express.Router()
+  r.use(requireAdmin(auth))
+  r.use('/security', securityRoutes(auth))
 
   if (settings) {
     const { store, installation } = settings
-    r.use('/settings', (req, res, next) => {
-      res.set('Cache-Control', 'no-store')
-      if (!isDashboardClient(req, dashboardSecret)) {
-        res.status(403).json({ error: 'Forbidden' })
-        return
-      }
-      next()
-    })
     const snapshot = () => ({ values: store.values, defaults: store.defaults, installation })
     r.get('/settings', (_req, res) => { res.json(snapshot()) })
     r.patch('/settings', express.json({ limit: '4kb' }), (req, res) => {
@@ -226,14 +206,7 @@ export function createAdminRouter({
 
   // Single request detail — used by the dashboard drawer to hydrate message
   // threads (the periodic WS broadcast omits messageList to stay cheap).
-  // Gated on a per-process token cookie set when the dashboard page is served;
-  // see app.ts. Prevents random LAN/local clients from reading the
-  // private message threads without first visiting the dashboard.
   r.get('/requests/:requestId', (req, res) => {
-    if (!isDashboardClient(req, dashboardSecret)) {
-      res.status(403).json({ error: 'Forbidden' })
-      return
-    }
     const { requestId } = req.params
     const detail = requestHistoryManager.getRequestDetail(requestId)
     if (!detail) {
@@ -243,14 +216,7 @@ export function createAdminRouter({
     res.json(detail)
   })
 
-  // Captured audio payload for dashboard playback — same dashboard session
-  // cookie gate as the request detail endpoint. Serves the binary bytes stored
-  // by the audio route under the router data dir.
   r.get('/audio/:requestId', async (req, res) => {
-    if (!isDashboardClient(req, dashboardSecret)) {
-      res.status(403).json({ error: 'Forbidden' })
-      return
-    }
     const { requestId } = req.params
     const entry = requestHistoryManager
       .getRecentRequests()
@@ -492,6 +458,7 @@ const BROADCAST_INTERVAL_MS = 2000
 const ACTIVE_STATUSES = new Set(['waiting', 'running'])
 
 export interface WsManagerConfig {
+  auth: AdminAuth
   server: Server
   discoveryManager: DiscoveryManager
   loadManager: LoadManager
@@ -524,8 +491,19 @@ export class WsManager {
   private server: WebSocketServer
   private timer: NodeJS.Timeout
 
-  constructor({ server, discoveryManager, loadManager, requestHistoryManager }: WsManagerConfig) {
-    this.server = new WebSocketServer({ server, path: '/ws' })
+  private unsubscribe: () => void
+
+  constructor({ server, discoveryManager, loadManager, requestHistoryManager, auth }: WsManagerConfig) {
+    this.server = new WebSocketServer({
+      server, path: '/ws', verifyClient: ({ req }: { req: IncomingMessage }) => auth.authorized(req), maxPayload: 1024,
+    })
+    const clients = new Map<WebSocket, IncomingMessage>()
+    const revoke = () => {
+      for (const [socket, req] of clients) {
+        if (!auth.authorized(req)) socket.close(4001, 'Sign in again')
+      }
+    }
+    this.unsubscribe = auth.onChange(revoke)
 
     function snapshot() {
       const requests = deriveDisplayStatuses(requestHistoryManager.getRecentRequests())
@@ -554,9 +532,14 @@ export class WsManager {
       })
     }
 
-    this.server.on('connection', socket => socket.send(snapshot()))
+    this.server.on('connection', (socket, req) => {
+      clients.set(socket, req)
+      socket.once('close', () => clients.delete(socket))
+      socket.send(snapshot())
+    })
     this.timer = setInterval(() => {
       if (!this.server.clients.size) return
+      revoke()
       const message = snapshot()
       for (const socket of this.server.clients) {
         if (socket.readyState === WebSocket.OPEN) socket.send(message)
@@ -566,6 +549,8 @@ export class WsManager {
 
   stop(): void {
     clearInterval(this.timer)
+    this.unsubscribe()
+    for (const client of this.server.clients) client.terminate()
     this.server.close()
   }
 }

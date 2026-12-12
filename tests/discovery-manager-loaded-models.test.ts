@@ -1,7 +1,7 @@
 // Probe integration: /api/ps populates per-node loaded-model state and learned
 // footprints, a failing /api/ps leaves the node reachable, and /admin/inventory
 // exposes it all.
-import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals'
+import { describe, it, expect, jest, beforeEach, afterEach, afterAll } from '@jest/globals'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,7 +16,7 @@ const { RequestHistoryManager } = await import('../src/request-history.js')
 const { createAdminRouter } = await import('../src/routes/admin.js')
 const { parseNodeMemoryGb } = await import('../src/config.js')
 const { default: express } = await import('express')
-const { listen, close, serverUrl } = await import('./fixtures.js')
+const { adminFixture, listen, close, serverUrl } = await import('./fixtures.js')
 const { NodeInfo, ModelInfo, ModelProfile } = await import('../src/models.js')
 const { computeEvictionSignal, FOOTPRINT_DISK_FACTOR } = await import('../src/routing-score.js')
 
@@ -233,13 +233,13 @@ describe('GET /admin/inventory — loaded-model state', () => {
         discoveryManager: dm,
         loadManager: new LoadManager({ maxConcurrentPerNode: 3 }),
         requestHistoryManager: new RequestHistoryManager(),
-        dashboardSecret: 'test-secret',
+        auth: admin.auth,
       }),
     )
     const server = await listen(app)
     try {
       const response = await fetch(serverUrl(server) + '/admin/inventory', {
-        headers: { Cookie: 'dashboard_token=test-secret' },
+        headers: { Cookie: 'router_session=test-secret' },
       })
       const data = await response.json()
       const node = data.nodes[HOST]
@@ -259,3 +259,6 @@ describe('GET /admin/inventory — loaded-model state', () => {
     }
   })
 })
+
+const admin = adminFixture()
+afterAll(admin.dispose)

@@ -183,8 +183,13 @@ export class RouterDashboard extends LitElement {
 
     this.ws.onopen = () => { this.wsState = 'connected' }
 
-    this.ws.onclose = () => {
+    this.ws.onclose = async event => {
       if (!this.isConnected) return
+      if (event.code === 4001) return location.reload()
+      try {
+        const response = await fetch('/admin/security')
+        if (response.status === 403) return location.reload()
+      } catch { /* Reconnect after a network interruption. */ }
       this.wsState = 'reconnecting'
       this.retryTimer = setTimeout(() => this.connect(), 3000)
     }

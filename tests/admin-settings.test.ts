@@ -1,3 +1,4 @@
+import { adminFixture } from './fixtures.js'
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -7,6 +8,7 @@ import { join } from 'node:path'
 import { createApp, type AppResult } from '../src/app.js'
 
 describe('dashboard settings', () => {
+  let admin: ReturnType<typeof adminFixture>
   let directory: string
   let application: AppResult
   let url: string
@@ -16,15 +18,13 @@ describe('dashboard settings', () => {
   async function start() {
     application = await createApp({
       ollamaNodes: [], autoDiscover: false, port: 0, discoveryInterval: 15000,
-      networkScanInterval: 60000, maxConcurrentPerNode: 3, settingsFile,
+      networkScanInterval: 60000, maxConcurrentPerNode: 3, settingsFile, authFile: admin.file,
     })
     application.server.listen(0, '127.0.0.1')
     await once(application.server, 'listening')
     const { port } = application.server.address() as AddressInfo
     const base = `http://127.0.0.1:${port}`
-    const dashboard = await fetch(base)
-    cookie = dashboard.headers.get('set-cookie')!.split(';')[0]
-    await dashboard.text()
+    cookie = 'router_session=test-secret'
     url = base + '/admin/settings'
   }
 
@@ -39,12 +39,14 @@ describe('dashboard settings', () => {
   })
 
   beforeEach(async () => {
+    admin = adminFixture()
     directory = mkdtempSync(join(tmpdir(), 'ollama-router-settings-'))
     settingsFile = join(directory, 'router-settings.json')
     await start()
   })
 
   afterEach(async () => {
+    admin.dispose()
     await stop()
     rmSync(directory, { recursive: true, force: true })
   })

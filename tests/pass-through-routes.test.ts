@@ -1,4 +1,4 @@
-import { postJson, startServer, close, listen, makeDiscovery, serverUrl } from './fixtures.js'
+import { adminFixture, postJson, startServer, close, listen, makeDiscovery, serverUrl } from './fixtures.js'
 import { RequestRouter } from '../src/request-router.js'
 import { json as readJson } from 'node:stream/consumers'
 import { describe, it, expect, afterEach, jest, beforeAll, afterAll } from '@jest/globals'
@@ -85,7 +85,9 @@ describe('native pass-through routes', () => {
     const discovery = makeDiscovery({ [serverUrl(upstreamServer)]: { [requested]: {}, [forced]: {} } })
     const load = new LoadManager({ maxConcurrentPerNode: 3 })
     const app = express()
-    createRoutes(app, discovery, load, new RequestRouter(discovery, load), createRequestHistoryManager())
+    const admin = adminFixture()
+    const headers = { Cookie: 'router_session=test-secret' }
+    createRoutes(app, discovery, load, new RequestRouter(discovery, load), createRequestHistoryManager(), undefined, admin.auth)
     routerServer = await listen(app)
     const base = serverUrl(routerServer)
     const chat = { model: requested, conversation_id: 'thread', messages: [{ role: 'user', content: 'hi' }] }
@@ -93,7 +95,7 @@ describe('native pass-through routes', () => {
     try {
       for (const expected of [forced, requested, forced, requested]) {
         if (expected === forced) {
-          expect((await postJson(base, '/admin/force-model', { model: forced })).status).toBe(200)
+          expect((await postJson(base, '/admin/force-model', { model: forced }, headers)).status).toBe(200)
         }
         const reply = await postJson(base, '/v1/chat/completions', chat)
         expect(reply.status).toBe(200)
@@ -101,7 +103,8 @@ describe('native pass-through routes', () => {
         expect(received.at(-1)).toBe(expected)
       }
     } finally {
-      await fetch(base + '/admin/force-model', { method: 'DELETE' })
+      await fetch(base + '/admin/force-model', { method: 'DELETE', headers })
+      admin.dispose()
     }
   })
 

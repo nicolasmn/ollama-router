@@ -1,3 +1,4 @@
+import './security-view.js'
 import { LitElement, html, nothing } from 'lit'
 import { live } from 'lit/directives/live.js'
 import { defaultPreferences, preferencesKey } from './dashboard-preferences.js'
@@ -33,6 +34,11 @@ const sections = {
       { key: 'showRequestPreviews', label: 'Request previews', help: 'Show the preview line below each request in the list.', toggle: true },
       { key: 'showOfflineNodes', label: 'Offline nodes', help: 'Include unreachable nodes in the dashboard inventory.', toggle: true },
     ],
+  },
+  security: {
+    title: 'Security',
+    description: 'Manage access to the administrator account.',
+    icon: 'M12 3 4 6v6q0 6 8 10 8-4 8-10V6zM9 12l2 2 4-5',
   },
   installation: {
     title: 'Installation',
@@ -204,6 +210,7 @@ export class SettingsView extends LitElement {
   }
 
   renderPanel(section) {
+    if (this.active === 'security') return html`<security-view></security-view>`
     if (this.active !== 'display' && (this.loading || this.loadError || !this.snapshot)) {
       return html`<div class="settings-placeholder" role="status">${this.loadError || 'Loading settings…'}
         ${this.loadError ? html`<button type="button" class="settings-button" @click=${this.load}>Retry</button>` : nothing}</div>`
